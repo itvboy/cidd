@@ -12,10 +12,12 @@ class OllamaProvider(LLMProvider):
         model: str = "muse-glimmer",
         base_url: str = "http://localhost:11434",
         timeout: float = 180.0,
+        response_schema: dict | None = None,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.response_schema = response_schema
 
     def generate(self, system_prompt: str, user_prompt: str) -> LLMResponse:
         payload = {
@@ -33,6 +35,10 @@ class OllamaProvider(LLMProvider):
                 {"role": "user", "content": user_prompt},
             ],
         }
+
+        if self.response_schema is not None:
+            payload["format"] = self.response_schema
+
         request = Request(
             f"{self.base_url}/api/chat",
             data=json.dumps(payload).encode("utf-8"),

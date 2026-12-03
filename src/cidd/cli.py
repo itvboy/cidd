@@ -13,6 +13,8 @@ from cidd.engine.generation import generate_graph, GenerationError
 from cidd.genome.parser import GenomeError, load_genome
 from cidd.genome.validator import validate_genome
 from cidd.engine.assembly import assemble, AssemblyError
+from cidd.workers.response_schema import WORKER_RESPONSE_SCHEMA
+from cidd.engine.selective import selective_generate
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -73,7 +75,11 @@ def main() -> None:
         default="ollama",
     )
     generate_command.add_argument("--model", default=None)
-
+    generate_command.add_argument(
+        "--structured",
+        action="store_true",
+        help="Use the structured worker response protocol v0.2",
+    )
 
     generate_command.add_argument(
         "--force",
@@ -86,7 +92,22 @@ def main() -> None:
         type=Path,
         default=None,
         help="Use a previously validated snapshot as the generation baseline",
-    )    
+    )
+
+    generate_command.add_argument(
+        "--reuse-run",
+        type=Path,
+        default=None,
+        help="Reuse implementations from a previous generation run",
+    )
+
+    generate_command.add_argument(
+        "--regenerate",
+        nargs="+",
+        metavar="CONTRACT_ID",
+        default=None,
+        help="Force regeneration of selected contracts",
+    )
 
 
     assemble_command = commands.add_parser(
@@ -196,6 +217,21 @@ def main() -> None:
     elif args.command == "generate":
         start_time = time.perf_counter()
         try:
+            if args.force and args.reuse_run is not None:
+                parser.error(
+                    "--force and --reuse-run cannot be combined"
+                )
+
+            if args.snapshot is not None and args.reuse_run is not None:
+                parser.error(
+                    "--snapshot and --reuse-run cannot be combined"
+                )
+
+            if args.regenerate and args.reuse_run is None:
+                parser.error(
+                    "--regenerate requires --reuse-run"
+                )
+
             if args.force and args.snapshot is not None:
                 parser.error("--force and --snapshot cannot be combined")
 
@@ -204,20 +240,53 @@ def main() -> None:
             project_root = args.graph.resolve().parent.parent
 
             snapshot = None
-            if not args.force:
-                snapshot = args.snapshot or select_active_snapshot(project_root)
+            if not args.force and args.reuse_run is None:
+                snapshot = (
+                    args.snapshot
+                    or select_active_snapshot(project_root)
+                )
+
+            if args.structured:
+                if args.provider != "ollama":
+                    parser.error(
+                        "Structured generation currently requires Ollama"
+                    )
+
+                if snapshot is not None:
+                    parser.error(
+                        "Structured generation currently requires --force "
+                        "when an active snapshot exists"
+                    )
+
+            provider_options = {}
+
+            if args.structured:
+                provider_options["response_schema"] = WORKER_RESPONSE_SCHEMA
 
             provider = create_provider(
                 provider=args.provider,
                 model=args.model,
+                **provider_options,
             )
 
-            if snapshot is None:
+            if args.reuse_run is not None:
+                report = selective_generate(
+                    args.graph,
+                    args.reuse_run,
+                    args.output,
+                    provider,
+                    structured=args.structured,
+                    force_contracts=set(args.regenerate or ()),
+                )
+
+            elif snapshot is None:
                 report = generate_graph(
                     args.graph,
                     args.output,
                     provider,
+                    structured=args.structured,
                 )
+
             else:
                 from cidd.engine.snapshot_selective import generate_from_snapshot
 
@@ -230,10 +299,11 @@ def main() -> None:
 
             mode = (
                 "FORCED" if args.force
+                else "SELECTIVE_FORCED" if args.regenerate
+                else "SELECTIVE" if args.reuse_run is not None
                 else "INCREMENTAL" if snapshot is not None
                 else "FULL"
             )
-
             report["generation_mode"] = mode
 
             manifest_path = Path(report["run_dir"]) / "manifest.json"

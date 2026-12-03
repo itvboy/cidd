@@ -19,6 +19,20 @@ FIELDS = {
 
 STATUSES = {"completed", "blocked", "failed"}
 
+TRAILING_MARKERS = ("<|eot|>",)
+
+
+def normalize_worker_content(content: str) -> str:
+    """Remove recognized model termination markers only."""
+
+    normalized = content.strip()
+
+    for marker in TRAILING_MARKERS:
+        if normalized.endswith(marker):
+            normalized = normalized[:-len(marker)].rstrip()
+
+    return normalized
+
 
 class WorkerResponseError(ValueError):
     """Invalid or inconsistent worker response."""
@@ -42,7 +56,7 @@ def parse_worker_response(
 ) -> StructuredWorkerResponse:
 
     try:
-        data = json.loads(content)
+        data = json.loads(normalize_worker_content(content))
     except (ValueError, TypeError) as exc:
         raise WorkerResponseError(
             "Worker returned invalid JSON"

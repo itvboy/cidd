@@ -12,22 +12,43 @@ from cidd.contracts.sealed import ContractDependency, SealedContract
 from cidd.workers.isolated import IsolatedWorker
 from cidd.providers.base import LLMProvider
 from cidd.engine.integrations import allowed_external_imports
+from cidd.engine.worker_output import extract_worker_source
 
 # Local debugging; never affects the model's input or generated source.
 INCLUDE_DEBUG_CONTEXT = True
 
 
 class PromptRecordingProvider(LLMProvider):
-    """Capture exactly the prompts sent by IsolatedWorker."""
+    """Capture prompts and persist original provider responses."""
 
     def __init__(self, delegate: LLMProvider):
         self.delegate = delegate
         self.messages: tuple[str, str] | None = None
+        self.response_path: Path | None = None
+        self.response = None
 
     def generate(self, system_prompt: str, user_prompt: str):
         self.messages = (system_prompt, user_prompt)
-        return self.delegate.generate(system_prompt, user_prompt)
+        self.response = None
 
+        response = self.delegate.generate(
+            system_prompt,
+            user_prompt,
+        )
+
+        self.response = response
+
+        if self.response_path is not None:
+            self.response_path.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            self.response_path.write_bytes(
+                response.content.encode("utf-8")
+            )
+
+        return response
 
 def debug_source(source: str, messages: tuple[str, str], language: str) -> str:
     """Append the original LLM messages as language-specific comments."""
@@ -109,7 +130,13 @@ _SAFE_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$")
 _EXT = {"dart": ".dart", "python": ".py", "go": ".go"}
 
 
-def generate_graph(graph_path: Path, output_dir: Path, provider: LLMProvider) -> dict:
+def generate_graph(
+    graph_path: Path,
+    output_dir: Path,
+    provider: LLMProvider,
+    *,
+    structured: bool = False,
+) -> dict:
     contracts = load_verified_graph(graph_path)  # preflight before any LLM usage
     if not contracts:
         raise GenerationError("No contracts to generate")
@@ -131,8 +158,13 @@ def generate_graph(graph_path: Path, output_dir: Path, provider: LLMProvider) ->
         raise GenerationError(
             f"Run already exists (no overwrite): {run_dir}"
         )
-    recorder = PromptRecordingProvider(provider) if INCLUDE_DEBUG_CONTEXT else None
-    worker = IsolatedWorker(recorder if recorder is not None else provider)
+
+    recorder = PromptRecordingProvider(provider)
+    worker = IsolatedWorker(
+        recorder,
+        structured=structured,
+    )
+
     results = []
     run_dir.mkdir(parents=True, exist_ok=False)
     # Exact sealed graph provenance for safe future selective reuse.
@@ -144,9 +176,27 @@ def generate_graph(graph_path: Path, output_dir: Path, provider: LLMProvider) ->
         start = time.perf_counter()
         entry = {"id": contract.contract_id, "status": "FAILED", "input_tokens": None,
                  "output_tokens": None, "elapsed_seconds": None}
+        recorder.messages = None
+        recorder.response = None
+
+        recorder.response_path = (
+            run_dir
+            / "responses"
+            / f"{contract.contract_id}.raw.txt"
+        )
+
         try:
             result = worker.generate(contract)
             response = result.response
+
+            from cidd.engine.worker_output import extract_worker_source
+
+            source_content = extract_worker_source(
+                result,
+                contract,
+                require_structured=structured,
+            )
+
             entry["input_tokens"] = response.input_tokens
             entry["output_tokens"] = response.output_tokens
             entry["elapsed_seconds"] = round(time.perf_counter() - start, 4)
@@ -169,12 +219,12 @@ def generate_graph(graph_path: Path, output_dir: Path, provider: LLMProvider) ->
                 else:
                     # A graph-only test without project imports can be normalized.
                     # Never guess a package name when an import needs resolving.
-                    if _san_re.search(r"(?m)^\s*import\s+['\"]", response.content):
+                    if _san_re.search(r"(?m)^\s*import\s+['\"]", source_content):
                         raise GenerationError("Missing pubspec.yaml; cannot resolve package imports")
                     _package_name = "cidd_staging"
                 try:
                     _sanitized = sanitize_dart(
-                        response.content,
+                        source_content,
                         contract_id=contract.contract_id,
                         dependencies=tuple(d.contract_id for d in contract.dependencies),
                         all_contract_ids=_all_ids,
@@ -197,7 +247,7 @@ def generate_graph(graph_path: Path, output_dir: Path, provider: LLMProvider) ->
                 entry["imports_rewritten"] = _sanitized.imports_rewritten
                 source = _sanitized.source.strip()
             else:
-                source = response.content.strip()
+                source = source_content.strip()
             if not source or source.startswith("```") or "```" in source:
                 # Preserve exactly what the provider returned, before rejecting it.
                 layer, name = contract.contract_id.split(".", 1)
@@ -229,10 +279,27 @@ def generate_graph(graph_path: Path, output_dir: Path, provider: LLMProvider) ->
                 entry["debug_path"] = debug_destination.relative_to(run_dir).as_posix()
             entry["status"] = "GENERATED"  # not validated, compiled, or accepted
             entry["path"] = destination.relative_to(run_dir).as_posix()
+            entry["source_sha256"] = hashlib.sha256(
+                destination.read_bytes()
+            ).hexdigest()
+
+
         except Exception as error:
-            entry["elapsed_seconds"] = round(time.perf_counter() - start, 4)
+            entry["elapsed_seconds"] = round(
+                time.perf_counter() - start, 4
+            )
             entry["error"] = f"{type(error).__name__}: {error}"
+
+        if recorder.response is not None:
+            entry["input_tokens"] = recorder.response.input_tokens
+            entry["output_tokens"] = recorder.response.output_tokens
+
+        if recorder.response_path.is_file():
+            entry["raw_response_path"] = (
+                recorder.response_path.relative_to(run_dir).as_posix()
+            )
         results.append(entry)
+
         # Persist an incremental manifest even if a later request fails.
         manifest = {"schema": "cidd.generation-run/0.1",  "run_id": run_id, "graph_fingerprint": fingerprint,
                     "results": results, "input_tokens": sum(x["input_tokens"] or 0 for x in results),

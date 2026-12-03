@@ -4,6 +4,10 @@ skill:
   target: use_case
 rules:
   - Implement exactly one use-case class and all specified business rules.
+  - The use-case class must be concrete and directly instantiable.
+  - Preserve the exact class name and constructor declared in the sealed public API.
+  - Do not introduce abstract use-case interfaces or additional implementation classes.
+  - Treat the sealed public API as a signature specification, not as compilable source code.
   - Depend only on provided public interfaces and never redefine dependencies.
   - Do not invent repository operations or change their signatures, including Future and nullability.
   - Follow the provided entity constructor contract; do not guess positional versus named arguments.

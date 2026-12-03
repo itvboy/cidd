@@ -54,3 +54,45 @@ def test_no_dependency_code_or_repository_access():
         ContractDependency("domain", "authorized interface"),
     ))
     assert IsolatedWorker(ExplodingProvider()).generate(contract).response.content == "ok"
+
+
+def test_structured_worker_response():
+    import json
+
+    class StructuredProvider(LLMProvider):
+        def generate(self, system_prompt, user_prompt):
+            assert "OUTPUT PROTOCOL" in system_prompt
+
+            return LLMResponse(
+                content=json.dumps({
+                    "schema": "cidd.worker-response/0.2",
+                    "contract_id": "domain.Counter",
+                    "status": "completed",
+                    "imports": [],
+                    "dependencies": [],
+                    "code": "class Counter {}",
+                    "issues": [],
+                    "comments": [],
+                }),
+                input_tokens=100,
+                output_tokens=50,
+            )
+
+    contract = SealedContract(
+        "domain.Counter",
+        "dart",
+        "Implement Counter",
+        (),
+    )
+
+    worker = IsolatedWorker(
+        StructuredProvider(),
+        structured=True,
+    )
+
+    result = worker.generate(contract)
+
+    assert result.structured is not None
+    assert result.structured.code == "class Counter {}"
+    assert result.response.input_tokens == 100
+    assert result.response.output_tokens == 50

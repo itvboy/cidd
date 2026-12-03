@@ -82,3 +82,41 @@ def test_rejects_missing_fields():
             json.dumps(response),
             "domain.Todo",
         )
+
+def test_accepts_known_trailing_eot_marker():
+    content = json.dumps(valid_response()) + "<|eot|>"
+
+    result = parse_worker_response(
+        content,
+        "domain.Todo",
+    )
+
+    assert result.status == "completed"
+    assert result.code == "class Todo {}"
+
+
+def test_rejects_unrecognized_trailing_content():
+    content = json.dumps(valid_response()) + "EXTRA_TEXT"
+
+    with pytest.raises(
+        WorkerResponseError,
+        match="invalid JSON",
+    ):
+        parse_worker_response(
+            content,
+            "domain.Todo",
+        )
+
+
+def test_rejects_eot_marker_inside_json():
+    content = (
+        '{"schema":"cidd.worker-response/0.2"}'
+        '<|eot|>'
+        '{"contract_id":"domain.Todo"}'
+    )
+
+    with pytest.raises(WorkerResponseError):
+        parse_worker_response(
+            content,
+            "domain.Todo",
+        )

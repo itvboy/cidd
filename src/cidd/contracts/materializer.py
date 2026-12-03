@@ -150,11 +150,13 @@ def derive_use_case_interface(
     repository_names: set[str],
     asynchronous: bool = False,
 ) -> str:
-    """Produce the minimal, stable public API for a Dart use case.
+    """Produce the sealed public API for a concrete Dart use case.
 
-    The method is synchronous in this MVP, matching the currently sealed
-    synchronous TodoRepository signatures. The constructor shape is stated
-    as a comment rather than inventing a compilable constructor body.
+    The generated API is a signature specification rather than
+    compilable Dart source code.
+
+    It declares the required constructor and execute method,
+    including synchronous or asynchronous return types.
     """
     if language.lower() != "dart":
         raise GenomeError("Automatic use-case interfaces currently support Dart only")
@@ -187,15 +189,22 @@ def derive_use_case_interface(
     repository_deps = [x for x in entry.get("depends_on", []) if x in repository_names]
     if len(repository_deps) > 1:
         raise GenomeError(f"application.{name}: ambiguous repository constructor dependencies")
-    lines = [f"// CIDD SEALED PUBLIC API: {name}"]
+
+    lines = [
+        f"// CIDD SEALED PUBLIC API: {name}",
+        "// API declaration only; not a complete implementation.",
+        "// Implement as exactly one concrete public class.",
+        f"class {name} {{",
+    ]
     if repository_deps:
         repository = repository_deps[0].split(".", 1)[1]
-        lines.append(f"// Required public constructor: {name}({repository} repository)")
-    lines.extend((f"abstract interface class {name} {{",
-                  f"  {result_type} execute({', '.join(rendered)});",
-                  "}"))
-    return "\n".join(lines)
+        lines.append(f"  {name}({repository} repository);")
 
+    lines.extend((
+        f"  {result_type} execute({', '.join(rendered)});",
+        "}",
+    ))
+    return "\n".join(lines)
 
 def _derived_interface(identifier: str, entry: dict, layer: str,
                        language: str, known_entities: set[str],

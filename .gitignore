@@ -11,3 +11,9 @@ build/
 dist/
 *.whl
 *.bak
+
+# CIDD generated artifacts
+/runs/
+
+# Local development patches
+/cidd_http_bootstrap_patch/

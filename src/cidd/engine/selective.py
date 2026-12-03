@@ -12,6 +12,7 @@ import shutil
 import time
 from datetime import datetime
 from pathlib import Path
+from cidd.engine.worker_output import extract_worker_source
 
 from cidd.engine.generation import (
     load_verified_graph,
@@ -50,23 +51,54 @@ def verified_snapshot(run: Path) -> dict:
     return old
 
 
-def plan(current: dict, old: dict, previous_manifest: dict) -> dict[str, str]:
-    before = {c['id']: c for c in old['contracts']}
-    successful = {e['id']: e for e in previous_manifest.get('results', [])
-                  if e.get('status') in ('GENERATED', 'REUSED')}
-    decisions = {}
-    for new in current['contracts']:
-        cid = new['id']
-        if cid not in before:
-            decisions[cid] = 'NEW'
-        elif signature(new) != signature(before[cid]):
-            decisions[cid] = 'CHANGED'
-        elif cid not in successful or not successful[cid].get('path'):
-            decisions[cid] = 'MISSING_SOURCE'
-        else:
-            decisions[cid] = 'UNCHANGED'
-    return decisions
+def plan(
+    current: dict,
+    old: dict,
+    previous_manifest: dict,
+    *,
+    force_contracts: set[str] | None = None,
+) -> dict[str, str]:
+    forced = set(force_contracts or ())
 
+    current_ids = {
+        c["id"] for c in current["contracts"]
+    }
+
+    unknown = forced - current_ids
+
+    if unknown:
+        raise GenerationError(
+            "Unknown contracts requested for regeneration: "
+            + ", ".join(sorted(unknown))
+        )
+
+    before = {
+        c["id"]: c for c in old["contracts"]
+    }
+
+    successful = {
+        e["id"]: e
+        for e in previous_manifest.get("results", [])
+        if e.get("status") in ("GENERATED", "REUSED")
+    }
+
+    decisions = {}
+
+    for new in current["contracts"]:
+        cid = new["id"]
+
+        if cid in forced:
+            decisions[cid] = "FORCED"
+        elif cid not in before:
+            decisions[cid] = "NEW"
+        elif signature(new) != signature(before[cid]):
+            decisions[cid] = "CHANGED"
+        elif cid not in successful or not successful[cid].get("path"):
+            decisions[cid] = "MISSING_SOURCE"
+        else:
+            decisions[cid] = "UNCHANGED"
+
+    return decisions
 
 def _source_path(cid: str, language: str) -> Path:
     if not SAFE_ID.fullmatch(cid) or language.lower() not in EXT:
@@ -75,13 +107,29 @@ def _source_path(cid: str, language: str) -> Path:
     return Path(layer) / (name + EXT[language.lower()])
 
 
-def selective_generate(graph_path: Path, previous_run: Path, output_root: Path, provider,
-                       *, run_id: str | None = None) -> dict:
+def selective_generate(
+    graph_path: Path,
+    previous_run: Path,
+    output_root: Path,
+    provider,
+    *,
+    run_id: str | None = None,
+    structured: bool = False,
+    force_contracts: set[str] | None = None,
+) -> dict:
+
     contracts = load_verified_graph(graph_path)
     current = json.loads(graph_path.read_text(encoding='utf-8'))
     old = verified_snapshot(previous_run)
     previous_manifest = json.loads((previous_run / 'manifest.json').read_text(encoding='utf-8'))
-    decisions = plan(current, old, previous_manifest)
+
+    decisions = plan(
+        current,
+        old,
+        previous_manifest,
+        force_contracts=force_contracts,
+    )
+
     previous_entries = {e['id']: e for e in previous_manifest.get('results', [])}
     run_id = run_id or datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     if not re.fullmatch(r'[A-Za-z0-9_-]+', run_id):
@@ -90,8 +138,13 @@ def selective_generate(graph_path: Path, previous_run: Path, output_root: Path, 
     run_dir.mkdir(parents=True, exist_ok=False)
     # Snapshot the exact verified current graph before any model call.
     shutil.copyfile(graph_path, run_dir / 'sealed-graph.json')
+
     recording_provider = PromptRecordingProvider(provider)
-    worker = IsolatedWorker(recording_provider)
+
+    worker = IsolatedWorker(
+        recording_provider,
+        structured=structured,
+    )
 
     results = []
     print("\nCIDD 0.1 - Contract Generation", flush=True)
@@ -105,6 +158,11 @@ def selective_generate(graph_path: Path, previous_run: Path, output_root: Path, 
         item = {'id': cid, 'status': 'FAILED', 'decision': decisions[cid],
                 'contract_hash': signature(next(x for x in current['contracts'] if x['id'] == cid)),
                 'input_tokens': 0, 'output_tokens': 0, 'elapsed_seconds': 0.0}
+
+        recording_provider.messages = None
+        recording_provider.response = None
+        recording_provider.response_path = None
+
         try:
             if decisions[cid] == 'UNCHANGED':
                 old_entry = previous_entries[cid]
@@ -114,23 +172,53 @@ def selective_generate(graph_path: Path, previous_run: Path, output_root: Path, 
                 old_path = previous_run / previous_rel
                 if not old_path.is_file():
                     raise GenerationError(f'Previous source missing for {cid}: {old_path}')
-                # Verify source provenance when a hash is available.
+
+                # Verify source integrity before reusing an implementation.
+                expected_hash = old_entry.get("source_sha256")
+
+                if not expected_hash:
+                    raise GenerationError(
+                        f"Previous source hash missing: {cid}"
+                    )
+
                 content = old_path.read_bytes()
-                if old_entry.get('source_sha256') and hashlib.sha256(content).hexdigest() != old_entry['source_sha256']:
-                    raise GenerationError(f'Previous source modified: {cid}')
+                actual_hash = hashlib.sha256(content).hexdigest()
+
+                if actual_hash != expected_hash:
+                    raise GenerationError(
+                        f"Previous source modified: {cid}"
+                    )
+
                 target.write_bytes(content)
+
                 item.update(status='REUSED', origin_run=previous_run.name, origin_path=previous_rel.as_posix())
             else:
-                response = worker.generate(contract).response
+                recording_provider.response_path = (
+                    run_dir
+                    / "responses"
+                    / f"{cid}.raw.txt"
+                )
+
+                result = worker.generate(contract)
+                response = result.response
+
                 item['input_tokens'] = response.input_tokens
                 item['output_tokens'] = response.output_tokens
+
+                worker_source = extract_worker_source(
+                    result,
+                    contract,
+                    require_structured=structured,
+                )
+
                 from cidd.engine.sanitizer import sanitize_dart, SanitizationError
                 if contract.language.lower() == 'dart':
                     pubspec = graph_path.parent.parent / 'pubspec.yaml'
                     match = re.search(r'(?m)^name:\s*([a-z][a-z0-9_]*)\s*(?:#.*)?$', pubspec.read_text(encoding='utf-8')) if pubspec.is_file() else None
                     if not match:
                         raise GenerationError('pubspec.yaml with valid package name required for Dart selective generation')
-                    source = sanitize_dart(response.content, contract_id=cid,
+
+                    source = sanitize_dart(worker_source, contract_id=cid,
                         dependencies=tuple(d.contract_id for d in contract.dependencies),
                         all_contract_ids=tuple(c.contract_id for c in contracts),
                         package_name=match.group(1),
@@ -140,7 +228,7 @@ def selective_generate(graph_path: Path, previous_run: Path, output_root: Path, 
                         }),
                     ).source.strip()
                 else:
-                    source = response.content.strip()
+                    source = worker_source.strip()
                 if not source or '```' in source:
                     raise GenerationError('Invalid source output')
 
@@ -172,16 +260,30 @@ def selective_generate(graph_path: Path, previous_run: Path, output_root: Path, 
 
             item['path'] = target_rel.as_posix()
             item['source_sha256'] = hashlib.sha256(target.read_bytes()).hexdigest()
+
         except Exception as exc:
-            item['error'] = f'{type(exc).__name__}: {exc}'
-            if 'response' in locals():
-                failure = run_dir / 'failed' / target_rel.parent / (target_rel.stem + '.raw.txt')
-                failure.parent.mkdir(parents=True, exist_ok=True)
-                failure.write_text(response.content, encoding='utf-8')
-                item['raw_response_path'] = failure.relative_to(run_dir).as_posix()
+            item["error"] = f"{type(exc).__name__}: {exc}"
+
         finally:
-            if 'response' in locals():
+            if recording_provider.response is not None:
+                item["input_tokens"] = (
+                    recording_provider.response.input_tokens
+                )
+                item["output_tokens"] = (
+                    recording_provider.response.output_tokens
+                )
+
+            raw_path = recording_provider.response_path
+
+            if raw_path is not None and raw_path.is_file():
+                item["raw_response_path"] = (
+                    raw_path.relative_to(run_dir).as_posix()
+                )
+
+            if "response" in locals():
                 del response
+
+
             item['elapsed_seconds'] = round(time.perf_counter() - start, 4)
             results.append(item)
             manifest = {'schema':'cidd.generation-run/0.1','graph_fingerprint':current['fingerprint'],
