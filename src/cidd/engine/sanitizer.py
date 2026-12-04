@@ -109,6 +109,9 @@ def sanitize_dart(raw: str, *, contract_id: str, dependencies: tuple[str, ...],
                     f'{layer}/{_snake(name)}.dart',
                     f'package:{layer}.{name}',
                     f'package:{layer}.{name}.dart',
+                    f'package:{layer}/{layer}.{name}.dart',
+                    f'package:your_app/{layer}/{name}.dart',
+                    f'package:your_app/{layer}/{_snake(name)}.dart',
                 }
                 if uri in guessed:
                     candidates.append(real_uri)
