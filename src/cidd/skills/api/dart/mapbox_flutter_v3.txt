@@ -1,97 +1,186 @@
 
-MAPBOX FLUTTER 3.x — VERIFIED API REFERENCE
+MAPBOX FLUTTER 3.34.1 — API REFERENCE
+Target platform: Android/iOS.
+API signatures extracted from the installed SDK.
 
-PURPOSE:
-Generate one Flutter presentation contract using the Mapbox Maps
-SDK, respecting CIDD contract isolation and the APIs verified
-against the target Flutter project.
+IMPORTS:
+- import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
+- import 'dart:async';     // Timer, Completer
+- import 'dart:convert';   // jsonDecode, jsonEncode, utf8
+- import 'dart:io';        // HttpClient, native platforms only
+- import 'dart:typed_data'; // Uint8List
+
+Import only libraries required by the implementation.
+Follow the active Worker Response Protocol.
+Internal contract imports are resolved by CIDD.
 
 CONTRACT ISOLATION:
-- Generate only the requested presentation contract.
-- Never reproduce Domain entities, use cases, repositories, or other screens.
-- Preserve the exact public widget class name and constructor.
-- Reference only declared application dependencies.
-- Internal contract imports are handled by the CIDD assembler.
-- Do not invent relative imports such as ../domain/ride.dart.
-- Do not invent package names or internal import paths.
-- Import the official Mapbox SDK using:
-  import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
+- Implement only the requested contract and its owned widgets.
+- Preserve public class names and constructor signatures.
+- Never redefine dependency contracts.
+- Never invent dependencies or SDK APIs.
 
 ACCESS TOKEN:
-- The application bootstrap initializes the Mapbox SDK before runApp.
-- Do not call MapboxOptions.setAccessToken inside a screen.
-- Do not call MapboxOptions.getAccessToken inside a screen.
-- When an explicit token is needed for an HTTP Directions API request,
-  read it using:
+- Bootstrap initializes Mapbox before runApp.
+- Never initialize the SDK again inside a screen.
+- For authorized Directions API requests, use:
   const token = String.fromEnvironment('MAPBOX_ACCESS_TOKEN');
-- Check for an empty token before making an HTTP request.
-- Never hardcode tokens, API keys, or credentials.
+- Check for an empty token before sending a request.
+- Never hardcode credentials.
 
-GEOGRAPHIC COORDINATES:
-- GeoJSON and Mapbox Position use LONGITUDE first, LATITUDE second.
-- Always construct Position(longitude, latitude).
-- Never reverse the coordinate order.
-- Never use Point.toJson() when an SDK API requires a Point.
+COORDINATES:
+- Position(longitude, latitude)
+- Point(coordinates: Position(longitude, latitude))
+- LineString(coordinates: positions)
+- positions must be List<Position>, NOT List<Point>.
+- Never reverse longitude and latitude.
+- Do not convert typed geometry to JSON unless required by the API.
 
-MAP INITIALIZATION:
-- Use the MapWidget widget from mapbox_maps_flutter.
-- Use CameraViewportState for the initial viewport.
-- CameraViewportState.center requires Point?, not Map<String, dynamic>.
-- Correct example:
+MAP WIDGET:
+Relevant constructor parameters:
+  MapWidget({
+    Key? key,
+    String styleUri = MapboxStyles.STANDARD,
+    ViewportState? viewport,
+    ViewportController? viewportController,
+    MapCreatedCallback? onMapCreated,
+  })
 
+MapCreatedCallback = void Function(MapboxMap map);
+
+CameraViewportState({
+  Point? center,
+  EdgeInsets? padding,
+  Offset? anchor,
+  double? zoom,
+  double? bearing,
+  double? pitch,
+})
+
+Example:
   MapWidget(
     viewport: CameraViewportState(
       center: Point(
         coordinates: Position(-99.1412, 19.4352),
       ),
       zoom: 14.0,
-      bearing: 0.0,
-      pitch: 0.0,
     ),
+    onMapCreated: _onMapCreated,
   )
 
-- Never pass Point(...).toJson() as CameraViewportState.center.
-- Never create a replacement or mock MapWidget.
+MAP INSTANCE:
+- The onMapCreated callback receives MapboxMap directly.
+- Store it as MapboxMap? when needed.
+- MapboxMap extends StyleManager.
+- Call style operations directly on MapboxMap.
+- MapboxMap.style is deprecated.
+- MapboxMap.annotations provides AnnotationManager.
 
-MAP ANNOTATIONS:
-- Use the Mapbox SDK annotation managers.
-- CircleAnnotationOptions.geometry requires a Point.
-- Use Point(coordinates: Position(longitude, latitude)).
-- Use only the role-specific marker required by the screen.
-- Do not invent GPS movement or live device locations.
-- Keep annotation and map creation asynchronous when required.
-- Do not silently create fake markers when SDK operations fail.
+ANNOTATION MANAGER FACTORIES:
+  Future<PointAnnotationManager>
+    createPointAnnotationManager({String? id, String? below});
+
+  Future<CircleAnnotationManager>
+    createCircleAnnotationManager({String? id, String? below});
+
+  Future<PolylineAnnotationManager>
+    createPolylineAnnotationManager({String? id, String? below});
+
+Access through map.annotations.
+
+POINT ANNOTATIONS:
+  Future<PointAnnotation> create(PointAnnotationOptions options);
+  Future<void> update(PointAnnotation annotation);
+  Future<void> delete(PointAnnotation annotation);
+  Future<void> deleteAll();
+  Future<List<PointAnnotation>> getAnnotations();
+
+Relevant PointAnnotationOptions parameters:
+  required Point geometry
+  Uint8List? image
+  String? iconImage
+
+PointAnnotation fields:
+  String id
+  Point geometry
+
+Store the returned PointAnnotation object, not an integer ID.
+Provide valid image bytes or a valid style image when rendering icons.
+
+POLYLINE ANNOTATIONS:
+  Future<PolylineAnnotation> create(PolylineAnnotationOptions options);
+  Future<void> update(PolylineAnnotation annotation);
+  Future<void> delete(PolylineAnnotation annotation);
+  Future<void> deleteAll();
+  Future<List<PolylineAnnotation>> getAnnotations();
+
+Relevant PolylineAnnotationOptions parameters:
+  required LineString geometry
+  int? lineColor
+  double? lineWidth
+  double? lineBorderWidth
+  int? lineBorderColor
+
+PolylineAnnotation fields:
+  String id
+  LineString geometry
+
+Example:
+  final manager = await map.annotations
+      .createPolylineAnnotationManager();
+
+  final route = await manager.create(
+    PolylineAnnotationOptions(
+      geometry: LineString(coordinates: positions),
+      lineColor: 0xFF2196F3,
+      lineWidth: 5.0,
+    ),
+  );
+
+Store the returned PolylineAnnotation object.
+Use integer ARGB colors, not hexadecimal strings.
+Pass annotation objects to update() and delete().
 
 DIRECTIONS API:
-- For a requested road route, obtain the actual route geometry
-  from the Mapbox Directions API.
-- Read the API token using String.fromEnvironment.
-- The driving endpoint uses longitude,latitude coordinate pairs.
-- Request geometries=geojson and overview=full when GeoJSON
-  coordinates are needed.
-- Validate HTTP status and decoded response structure.
+- Use the actual Mapbox Directions API when a road route is required.
+- Use authorized HTTP operations only.
+- Request geometries=geojson and overview=full.
+- Validate HTTP status and response structure.
 - Check that routes is a nonempty list.
-- Check that geometry contains a valid coordinates list.
-- GeoJSON route coordinates use [longitude, latitude].
-- Convert coordinates into the SDK's required geometry types.
-- Do not invent or hand-draw a route when the request fails.
-- Preserve the map and display a useful error if loading fails.
-- Dispose HTTP clients and map-related resources appropriately.
+- Convert GeoJSON coordinate pairs to Position objects.
+- Build List<Position> for LineString.
+- Never fabricate routes when requests fail.
+- Preserve the map and report loading errors.
+- Close owned HTTP clients appropriately.
 
-FLUTTER LIFECYCLE:
-- Use mounted checks before setState after awaited operations.
-- Dispose timers, controllers, and other owned resources.
-- Do not continuously recreate annotation managers on rebuild.
-- Keep map gestures available outside UI overlays.
+LIFECYCLE:
+- Check mounted before setState after awaited operations.
+- Cancel owned timers in dispose().
+- Do not recreate annotation managers on every rebuild.
+- Initialize managers when the map is ready.
+- Keep map gestures available outside overlays.
+- Render only the markers required by the contract.
+- Never fabricate live GPS positions.
 
-API COMPATIBILITY:
-- Do not invent SDK constructors, methods, getters, or parameters.
-- Use the public API of the installed mapbox_maps_flutter 3.x SDK.
-- Do not assume an API from a different SDK major version exists.
-- Prefer typed SDK objects over arbitrary JSON maps.
-- Avoid deprecated SDK APIs when supported alternatives are known.
+INVALID API REFERENCES:
+- MapWidgetController
+- LineAnnotationManager
+- LineAnnotationOptions
+- MapboxMap.mapboxMap
+- MapboxMap.styles
+- Integer annotation identifiers
+- String colors for integer color properties
+- List<Point> for LineString.coordinates
+- JSON maps for CameraViewportState.center
+
+PLATFORM LIMITATIONS:
+- PolylineAnnotationManager is unsupported on Web in 3.34.1.
+- Web implementations require appropriate style layers and sources.
+- dart:io is unavailable on Flutter Web.
 
 OUTPUT:
-- Output valid Dart source only.
-- No Markdown fences, explanations, mocks, or placeholder classes.
-- Implement only the requested screen and its owned helper widgets.
+- Generate valid Dart source using the active worker protocol.
+- Declare every required external import.
+- Do not duplicate imports.
+- Do not invent constructors, methods, getters or parameters.
+- Do not generate mocks, placeholder classes or dependency definitions.

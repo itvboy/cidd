@@ -56,10 +56,23 @@ rules:
   - Do not include examples, test doubles or unrelated declarations.
 
   # DART IMPORT RULES:
+  - Explicitly import every Dart SDK library required by the generated implementation.
+  - Timer, Completer and StreamController require dart:async.
+  - jsonEncode, jsonDecode, utf8 and base64Decode require dart:convert.
+  - HttpClient, File and Directory require dart:io.
+  - Uint8List and ByteData require dart:typed_data.
+  - Random, sqrt and atan2 require dart:math.
+  - Never assume Flutter Material exports all Dart SDK symbols.
+  - Do not declare unused imports.
+  - Follow the active Worker Response Protocol for output formatting.
+  - When structured output is required, declare imports in the imports field.
+  - Do not duplicate imports inside the code field when using structured output.
+  - Verify that every external symbol used has a corresponding import.
   - Never invent Dart SDK import URIs.
   - Valid Dart SDK imports use the dart:library format.
   - Never use spaces in import URIs.
   - Use distinct aliases for distinct imported libraries.
   - Prefer unaliased internal dependency references.
   - The deterministic assembler resolves internal dependency imports.
-  - Output valid Dart source without Markdown fences.
+  - Generate valid Dart source code using the active worker output protocol.
+  
