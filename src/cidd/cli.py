@@ -82,6 +82,13 @@ def main() -> None:
     )
 
     generate_command.add_argument(
+        "--package-name",
+        type=str,
+        default=None,
+        help="Explicit Dart package name for staged generation",
+    )
+
+    generate_command.add_argument(
         "--force",
         action="store_true",
         help="Regenerate all contracts without reusing previous implementations",
@@ -269,6 +276,13 @@ def main() -> None:
                 **provider_options,
             )
 
+            if args.package_name is not None and (
+                args.reuse_run is not None or snapshot is not None
+            ):
+                raise ValueError(
+                    "--package-name currently supports full generation only"
+                )
+
             if args.reuse_run is not None:
                 report = selective_generate(
                     args.graph,
@@ -285,8 +299,8 @@ def main() -> None:
                     args.output,
                     provider,
                     structured=args.structured,
+                    package_name=args.package_name,
                 )
-
             else:
                 from cidd.engine.snapshot_selective import generate_from_snapshot
 

@@ -136,7 +136,12 @@ def generate_graph(
     provider: LLMProvider,
     *,
     structured: bool = False,
-) -> dict:
+    package_name: str | None = None,
+) -> dict:    
+    if package_name is not None:
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", package_name):
+            raise GenerationError("Invalid Dart package name")
+        
     contracts = load_verified_graph(graph_path)  # preflight before any LLM usage
     if not contracts:
         raise GenerationError("No contracts to generate")
@@ -205,23 +210,38 @@ def generate_graph(
                 from cidd.engine.sanitizer import sanitize_dart, SanitizationError
                 import json as _san_json
                 import re as _san_re
-                _spec = _san_json.loads(contract.specification)
-                _package = _san_json.loads(graph_path.read_text(encoding="utf-8"))
+
                 _all_ids = tuple(c.contract_id for c in contracts)
-                # project name is not stored in the 0.1 graph: read a stable package
-                # name from the caller's Flutter pubspec.yaml, never from the model.
-                _pubspec = graph_path.parent.parent / "pubspec.yaml"
-                if _pubspec.is_file():
-                    _name_match = _san_re.search(r"(?m)^name:\s*([a-z][a-z0-9_]*)\s*$", _pubspec.read_text(encoding="utf-8"))
-                    if not _name_match:
-                        raise GenerationError("Cannot read Dart package name from pubspec.yaml")
-                    _package_name = _name_match.group(1)
+
+                if package_name is not None:
+                    _package_name = package_name
                 else:
-                    # A graph-only test without project imports can be normalized.
-                    # Never guess a package name when an import needs resolving.
-                    if _san_re.search(r"(?m)^\s*import\s+['\"]", source_content):
-                        raise GenerationError("Missing pubspec.yaml; cannot resolve package imports")
-                    _package_name = "cidd_staging"
+                    _pubspec = graph_path.parent.parent / "pubspec.yaml"
+
+                    if _pubspec.is_file():
+                        _name_match = _san_re.search(
+                            r"(?m)^name:\s*([a-z][a-z0-9_]*)\s*$",
+                            _pubspec.read_text(encoding="utf-8"),
+                        )
+
+                        if not _name_match:
+                            raise GenerationError(
+                                "Cannot read Dart package name from pubspec.yaml"
+                            )
+
+                        _package_name = _name_match.group(1)
+
+                    else:
+                        if _san_re.search(
+                            r"(?m)^\s*import\s+['\"]",
+                            source_content,
+                        ):
+                            raise GenerationError(
+                                "Missing pubspec.yaml; cannot resolve package imports"
+                            )
+
+                        _package_name = "cidd_staging"
+
                 try:
                     _sanitized = sanitize_dart(
                         source_content,
@@ -248,6 +268,7 @@ def generate_graph(
                 source = _sanitized.source.strip()
             else:
                 source = source_content.strip()
+            
             if not source or source.startswith("```") or "```" in source:
                 # Preserve exactly what the provider returned, before rejecting it.
                 layer, name = contract.contract_id.split(".", 1)
