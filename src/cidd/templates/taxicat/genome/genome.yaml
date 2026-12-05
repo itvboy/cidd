@@ -245,7 +245,23 @@ presentation:
       \ IN_PROGRESS.\n- Hide the route when no ride is assigned or its status is\n  REQUESTED, ACCEPTED,\
       \ COMPLETED, or CANCELLED.\n- Update route visibility immediately after StartRide and\n  CompleteRide\
       \ return successfully.\n- Remove the previous route when the ride is completed.\n- Do not show a\
-      \ route merely because the map has loaded.\n- Do not fabricate a ride or route geometry.\n"
+      \ route merely because the map has loaded.\n- Do not fabricate a ride or route geometry.\n\nASSIGNED\
+      \ RIDE STATE MANAGEMENT:\n\n- ListAvailableRides returns only REQUESTED rides.\n- Never use ListAvailableRides\
+      \ to retrieve an assigned ride.\n- Maintain available rides and the assigned ride as\n  independent\
+      \ state variables.\n- After AcceptRide succeeds, retain the Ride returned\n  by the server as the\
+      \ current assigned ride.\n- Retain the assigned ride ID throughout its lifecycle.\n- Refresh the\
+      \ assigned ride using GetRideStatus every\n  two seconds while an assigned ride exists.\n- Never\
+      \ clear the assigned ride merely because it is\n  absent from the available rides list.\n- Show\
+      \ Start Ride when the assigned ride has status\n  ACCEPTED and belongs to driver ID 20.\n- After\
+      \ StartRide succeeds, immediately update the\n  assigned ride using the returned Ride.\n- Show Complete\
+      \ Ride when the assigned ride has status\n  IN_PROGRESS and belongs to driver ID 20.\n- After CompleteRide\
+      \ succeeds, process the returned\n  Ride and clear the assigned ride if it is COMPLETED.\n- Clear\
+      \ the assigned ride when the server confirms\n  COMPLETED or CANCELLED.\n- Do not fabricate local\
+      \ ride statuses.\n- Do not clear the assigned ride on transient\n  connection errors.\n- Do not\
+      \ allow accepting another ride while the\n  driver has an active assigned ride.\n- Prevent overlapping\
+      \ polling requests and stale\n  responses from overwriting newer ride states.\n- Preserve remote\
+      \ server authority at all times.\n- Recovery of assigned rides after application\n  restart is outside\
+      \ the scope of this MVP.\n"
     map:
       provider: mapbox
       token_env: MAPBOX_ACCESS_TOKEN
@@ -259,6 +275,7 @@ presentation:
     - AcceptRide
     - StartRide
     - CompleteRide
+    - GetRideStatus
     widgets:
     - DriverHeaderCard
     - DriverRidePanel
@@ -273,3 +290,4 @@ presentation:
     - application.AcceptRide
     - application.StartRide
     - application.CompleteRide
+    - application.GetRideStatus

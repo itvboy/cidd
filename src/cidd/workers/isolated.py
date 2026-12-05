@@ -61,6 +61,12 @@ Rules:
 - contract_id must equal the requested contract.
 - Use status "completed" only when implementation succeeds.
 - Return the complete implementation in "code".
+- Encode source-code line breaks correctly in JSON.
+- Do not double-escape source-code line breaks.
+- After JSON decoding, the code must contain actual
+  line breaks between statements.
+- Never emit literal backslash-n sequences outside
+  valid source-code strings or comments.
 - Declare required imports in the "imports" array.
 - For Dart, each imports entry must be a complete import statement.
 - Do not duplicate import statements inside "code".

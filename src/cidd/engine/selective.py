@@ -34,6 +34,7 @@ from cidd.engine.sanitizer import (
     sanitize_dart,
     SanitizationError,
 )
+from typing import cast
 
 
 EXT = {'dart': '.dart', 'go': '.go', 'python': '.py'}
@@ -314,23 +315,28 @@ def selective_generate(
 
                 target.write_text(source + '\n', encoding='utf-8')
 
-                if INCLUDE_DEBUG_CONTEXT and recording_provider.messages is not None:
+                messages = cast(
+                    tuple[str, str] | None,
+                    recording_provider.messages,
+                )
+
+                if INCLUDE_DEBUG_CONTEXT and messages is not None:
                     debug_path = (
                         run_dir
                         / "debug"
                         / target_rel.parent
                         / (target_rel.stem + ".prompt.txt")
                     )
+
                     debug_path.parent.mkdir(parents=True, exist_ok=True)
 
-                    system_prompt, user_prompt = recording_provider.messages
+                    system_prompt, user_prompt = messages
 
                     debug_path.write_text(
                         "=== SYSTEM PROMPT ===\n"
                         + system_prompt
                         + "\n\n=== USER CONTEXT ===\n"
-                        + user_prompt
-                        + "\n",
+                        + user_prompt,
                         encoding="utf-8",
                     )
 

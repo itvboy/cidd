@@ -36,6 +36,24 @@ COORDINATES:
 - Never reverse longitude and latitude.
 - Do not convert typed geometry to JSON unless required by the API.
 
+GEOJSON COORDINATE CONVERSION:
+
+Each GeoJSON coordinate pair maps to exactly one Position.
+
+Correct implementation:
+
+  final positions = coordinates.map<Position>((coordinate) {
+    final pair = coordinate as List<dynamic>;
+    return Position(
+      (pair[0] as num).toDouble(),
+      (pair[1] as num).toDouble(),
+    );
+  }).toList();
+
+- The resulting collection must be List<Position>.
+- Never use map<List<Position>>() when returning Position.
+- Use num.toDouble() for decoded JSON coordinates.
+
 MAP WIDGET:
 Relevant constructor parameters:
   MapWidget({
@@ -67,6 +85,26 @@ Example:
     ),
     onMapCreated: _onMapCreated,
   )
+
+CONST CONSTRUCTOR SAFETY:
+
+- Point and Position are not const constructors.
+- Do not use const on constructor expressions containing
+  non-const Mapbox geometry objects.
+
+Incorrect:
+
+  const CameraViewportState(
+    center: Point(coordinates: Position(longitude, latitude)),
+    zoom: 14.0,
+  )
+
+Correct:
+
+  CameraViewportState(
+    center: Point(coordinates: Position(longitude, latitude)),
+    zoom: 14.0,
+  )  
 
 MAP INSTANCE:
 - The onMapCreated callback receives MapboxMap directly.
