@@ -651,6 +651,19 @@ def build_graph(genome: dict) -> ContractGraph:
         contracts.append(SealedContract(identifier, language, specification,
                                         tuple(dependencies), skill))
 
+    presentation = _presentation_metadata(genome)
+
+    return seal_graph(contracts, presentation)
+
+
+def seal_graph(
+    contracts,
+    presentation: dict | None = None,
+) -> ContractGraph:
+    """Seal materialized contracts using the canonical fingerprint."""
+
+    contracts = tuple(contracts)
+
     contract_data = [
         {
             "id": c.contract_id,
@@ -665,9 +678,6 @@ def build_graph(genome: dict) -> ContractGraph:
         for c in contracts
     ]
 
-    presentation = _presentation_metadata(genome)
-
-    # Keep old single-screen fingerprints unchanged.
     fingerprint_data = (
         contract_data
         if presentation is None
@@ -689,7 +699,7 @@ def build_graph(genome: dict) -> ContractGraph:
     ).hexdigest()
 
     return ContractGraph(
-        tuple(contracts),
+        contracts,
         fingerprint,
         presentation,
     )
