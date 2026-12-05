@@ -6,6 +6,10 @@ from cidd.contracts.materializer import build_graph, write_graph
 from cidd.engine.generation import generate_graph
 from cidd.engine.selective import selective_generate
 from cidd.providers.base import LLMProvider, LLMResponse
+import pytest
+
+from cidd.engine.generation import GenerationError
+
 
 
 class RecordingStructuredProvider(LLMProvider):
@@ -344,3 +348,308 @@ def test_selective_rejects_missing_source_hash(tmp_path):
     assert entries["domain.Category"]["status"] == "REUSED"
 
     assert provider.calls == []
+
+
+def test_full_generation_with_explicit_package(tmp_path):
+    graph_path = make_graph(tmp_path)
+
+    # Simulate a graph located outside a Flutter project.
+    (tmp_path / "pubspec.yaml").unlink()
+
+    provider = RecordingStructuredProvider()
+
+    report = generate_graph(
+        graph_path,
+        tmp_path / "baseline",
+        provider,
+        structured=True,
+        package_name="taxicat_mobile",
+    )
+
+    assert report["package_name"] == "taxicat_mobile"
+
+    assert all(
+        entry["status"] == "GENERATED"
+        for entry in report["results"]
+    )
+
+    manifest = json.loads(
+        (Path(report["run_dir"]) / "manifest.json")
+        .read_text(encoding="utf-8")
+    )
+
+    assert manifest["package_name"] == "taxicat_mobile"
+
+    assert len(provider.calls) == 2
+
+
+def test_selective_with_explicit_package(tmp_path):
+    graph_path, baseline = make_baseline(tmp_path)
+
+    original_files = snapshot_files(baseline)
+
+    (tmp_path / "pubspec.yaml").unlink()
+
+    provider = RecordingStructuredProvider(revision=2)
+
+    report = selective_generate(
+        graph_path,
+        baseline,
+        tmp_path / "selective",
+        provider,
+        structured=True,
+        force_contracts={"domain.Todo"},
+        package_name="selective_test",
+    )
+
+    entries = {
+        entry["id"]: entry
+        for entry in report["results"]
+    }
+
+    assert report["package_name"] == "selective_test"
+
+    assert provider.calls == ["domain.Todo"]
+
+    assert entries["domain.Todo"]["status"] == "GENERATED"
+    assert entries["domain.Category"]["status"] == "REUSED"
+
+    assert entries["domain.Category"]["input_tokens"] == 0
+    assert entries["domain.Category"]["output_tokens"] == 0
+
+    run_dir = Path(report["run_dir"])
+
+    original = baseline / "domain" / "Category.dart"
+    reused = run_dir / entries["domain.Category"]["path"]
+
+    assert original.read_bytes() == reused.read_bytes()
+
+    assert snapshot_files(baseline) == original_files
+
+    manifest = json.loads(
+        (run_dir / "manifest.json")
+        .read_text(encoding="utf-8")
+    )
+
+    assert manifest["package_name"] == "selective_test"
+
+
+def test_selective_rejects_incompatible_package(tmp_path):
+    graph_path, baseline = make_baseline(tmp_path)
+
+    original_files = snapshot_files(baseline)
+
+    provider = RecordingStructuredProvider()
+
+    output = tmp_path / "selective"
+
+    with pytest.raises(
+        GenerationError,
+        match="Dart package mismatch",
+    ):
+        selective_generate(
+            graph_path,
+            baseline,
+            output,
+            provider,
+            structured=True,
+            package_name="radar_botanero",
+        )
+
+    assert provider.calls == []
+
+    assert not output.exists()
+
+    assert snapshot_files(baseline) == original_files
+
+
+def test_selective_inherits_package_from_manifest(tmp_path):
+    graph_path, baseline = make_baseline(tmp_path)
+
+    (tmp_path / "pubspec.yaml").unlink()
+
+    provider = RecordingStructuredProvider(revision=2)
+
+    report = selective_generate(
+        graph_path,
+        baseline,
+        tmp_path / "selective",
+        provider,
+        structured=True,
+        force_contracts={"domain.Todo"},
+    )
+
+    assert report["package_name"] == "selective_test"
+
+    assert provider.calls == ["domain.Todo"]
+
+    entries = {
+        entry["id"]: entry
+        for entry in report["results"]
+    }
+
+    assert entries["domain.Category"]["status"] == "REUSED"
+    assert entries["domain.Todo"]["status"] == "GENERATED"
+
+
+def test_selective_accepts_legacy_manifest(tmp_path):
+    graph_path, baseline = make_baseline(tmp_path)
+
+    manifest_path = baseline / "manifest.json"
+
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8")
+    )
+
+    # Simulate a run created before package metadata existed.
+    manifest.pop("package_name")
+
+    manifest_path.write_text(
+        json.dumps(manifest),
+        encoding="utf-8",
+    )
+
+    (tmp_path / "pubspec.yaml").unlink()
+
+    original_files = snapshot_files(baseline)
+
+    provider = RecordingStructuredProvider(revision=2)
+
+    report = selective_generate(
+        graph_path,
+        baseline,
+        tmp_path / "selective",
+        provider,
+        structured=True,
+        force_contracts={"domain.Todo"},
+        package_name="selective_test",
+    )
+
+    assert report["package_name"] == "selective_test"
+
+    assert provider.calls == ["domain.Todo"]
+
+    entries = {
+        entry["id"]: entry
+        for entry in report["results"]
+    }
+
+    assert entries["domain.Category"]["status"] == "REUSED"
+    assert entries["domain.Todo"]["status"] == "GENERATED"
+
+    original = baseline / "domain" / "Category.dart"
+
+    reused = (
+        Path(report["run_dir"])
+        / entries["domain.Category"]["path"]
+    )
+
+    assert original.read_bytes() == reused.read_bytes()
+
+    assert snapshot_files(baseline) == original_files
+
+
+def test_selective_rejects_invalid_package(tmp_path):
+    graph_path, baseline = make_baseline(tmp_path)
+
+    provider = RecordingStructuredProvider()
+
+    output = tmp_path / "selective"
+
+    with pytest.raises(
+        GenerationError,
+        match="Invalid Dart package name",
+    ):
+        selective_generate(
+            graph_path,
+            baseline,
+            output,
+            provider,
+            structured=True,
+            package_name="Invalid-Package",
+        )
+
+    assert provider.calls == []
+
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "import_package",
+    ["selective_test", "foreign_package"],
+)
+def test_legacy_manifest_import_compatibility(
+    tmp_path,
+    import_package,
+):    
+    graph_path, baseline = make_baseline(tmp_path)
+
+    manifest_path = baseline / "manifest.json"
+
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8")
+    )
+
+    # Simulate a historical manifest without package identity.
+    manifest.pop("package_name", None)
+
+    category_entry = next(
+        entry
+        for entry in manifest["results"]
+        if entry["id"] == "domain.Category"
+    )
+
+    source_path = baseline / category_entry["path"]
+
+    # Introduce a package import into the historical source.
+    source = (
+        f"import 'package:{import_package}/external.dart';\n"
+        + source_path.read_text(encoding="utf-8")
+    )
+
+    source_path.write_text(source, encoding="utf-8")
+
+    category_entry["source_sha256"] = hashlib.sha256(
+        source_path.read_bytes()
+    ).hexdigest()
+
+    manifest_path.write_text(
+        json.dumps(manifest),
+        encoding="utf-8",
+    )
+
+    # Category has no declared dependencies, so neither
+    # import is permitted by the contract isolation policy.
+    original_files = snapshot_files(baseline)
+
+    (tmp_path / "pubspec.yaml").unlink()
+
+    provider = RecordingStructuredProvider()
+
+    report = selective_generate(
+        graph_path,
+        baseline,
+        tmp_path / "selective",
+        provider,
+        structured=True,
+        package_name="selective_test",
+    )
+
+    entries = {
+        entry["id"]: entry
+        for entry in report["results"]
+    }
+
+    # Even a matching package cannot authorize an
+    # undeclared dependency.
+    assert entries["domain.Category"]["status"] == "FAILED"
+
+    assert "Unknown or undeclared import" in (
+        entries["domain.Category"]["error"]
+    )
+
+    assert entries["domain.Todo"]["status"] == "REUSED"
+
+    assert provider.calls == []
+
+    assert snapshot_files(baseline) == original_files

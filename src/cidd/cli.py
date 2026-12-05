@@ -276,11 +276,9 @@ def main() -> None:
                 **provider_options,
             )
 
-            if args.package_name is not None and (
-                args.reuse_run is not None or snapshot is not None
-            ):
+            if args.package_name is not None and snapshot is not None:
                 raise ValueError(
-                    "--package-name currently supports full generation only"
+                    "--package-name is not supported with snapshots yet"
                 )
 
             if args.reuse_run is not None:
@@ -291,6 +289,7 @@ def main() -> None:
                     provider,
                     structured=args.structured,
                     force_contracts=set(args.regenerate or ()),
+                    package_name=args.package_name,
                 )
 
             elif snapshot is None:

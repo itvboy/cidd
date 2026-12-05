@@ -34,6 +34,10 @@ def _path(contract_id: str, package_name: str) -> str:
 def sanitize_dart(raw: str, *, contract_id: str, dependencies: tuple[str, ...],
                   all_contract_ids: tuple[str, ...], package_name: str,
                   allowed_external: tuple[str, ...] = ()) -> SanitizationResult:
+
+    # Normalize platform-specific line endings.
+    raw = raw.replace("\r\n", "\n")
+    
     if not re.fullmatch(r'[a-z][a-z0-9_]*', package_name):
         raise SanitizationError('Invalid Dart package name')
     fenced = _FENCE.fullmatch(raw)

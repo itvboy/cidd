@@ -24,6 +24,17 @@ from cidd.engine.generation import (
 from cidd.workers.isolated import IsolatedWorker
 from cidd.providers.factory import create_provider
 from cidd.engine.integrations import allowed_external_imports
+from cidd.engine.dart_package import (
+    DartPackageError,
+    resolve_package_name,
+    validate_package_compatibility,
+)
+
+from cidd.engine.sanitizer import (
+    sanitize_dart,
+    SanitizationError,
+)
+
 
 EXT = {'dart': '.dart', 'go': '.go', 'python': '.py'}
 SAFE_ID = re.compile(r'^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$')
@@ -116,12 +127,32 @@ def selective_generate(
     run_id: str | None = None,
     structured: bool = False,
     force_contracts: set[str] | None = None,
+    package_name: str | None = None,
 ) -> dict:
-
+    
     contracts = load_verified_graph(graph_path)
     current = json.loads(graph_path.read_text(encoding='utf-8'))
     old = verified_snapshot(previous_run)
     previous_manifest = json.loads((previous_run / 'manifest.json').read_text(encoding='utf-8'))
+
+    previous_package = previous_manifest.get("package_name")
+
+    try:
+        package_name = resolve_package_name(
+            graph_path,
+            package_name,
+        )
+
+        if package_name is None:
+            package_name = previous_package
+
+        validate_package_compatibility(
+            package_name,
+            previous_package,
+        )
+
+    except DartPackageError as exc:
+        raise GenerationError(str(exc)) from exc
 
     decisions = plan(
         current,
@@ -189,6 +220,43 @@ def selective_generate(
                         f"Previous source modified: {cid}"
                     )
 
+
+                if (
+                    contract.language.lower() == "dart"
+                    and package_name is not None
+                ):
+                    try:
+                        checked = sanitize_dart(
+                            content.decode("utf-8"),
+                            contract_id=cid,
+                            dependencies=tuple(
+                                d.contract_id
+                                for d in contract.dependencies
+                            ),
+                            all_contract_ids=tuple(
+                                c.contract_id for c in contracts
+                            ),
+                            package_name=package_name,
+                            allowed_external=allowed_external_imports({
+                                "id": contract.contract_id,
+                                "specification": contract.specification,
+                            }),
+                        )
+
+                    except SanitizationError as exc:
+                        raise GenerationError(
+                            f"Previous Dart source is incompatible "
+                            f"with package {package_name}: {cid}: {exc}"
+                        ) from exc
+
+                    if checked.imports_rewritten:
+                        raise GenerationError(
+                            f"Previous Dart source requires import "
+                            f"rewrites: {cid}"
+                        )
+
+
+
                 target.write_bytes(content)
 
                 item.update(status='REUSED', origin_run=previous_run.name, origin_path=previous_rel.as_posix())
@@ -211,24 +279,36 @@ def selective_generate(
                     require_structured=structured,
                 )
 
-                from cidd.engine.sanitizer import sanitize_dart, SanitizationError
-                if contract.language.lower() == 'dart':
-                    pubspec = graph_path.parent.parent / 'pubspec.yaml'
-                    match = re.search(r'(?m)^name:\s*([a-z][a-z0-9_]*)\s*(?:#.*)?$', pubspec.read_text(encoding='utf-8')) if pubspec.is_file() else None
-                    if not match:
-                        raise GenerationError('pubspec.yaml with valid package name required for Dart selective generation')
 
-                    source = sanitize_dart(worker_source, contract_id=cid,
-                        dependencies=tuple(d.contract_id for d in contract.dependencies),
-                        all_contract_ids=tuple(c.contract_id for c in contracts),
-                        package_name=match.group(1),
+                if contract.language.lower() == "dart":
+
+                    if package_name is None:
+                        raise GenerationError(
+                            "Dart selective generation requires "
+                            "--package-name or a valid pubspec.yaml"
+                        )
+
+                    source = sanitize_dart(
+                        worker_source,
+                        contract_id=cid,
+                        dependencies=tuple(
+                            d.contract_id
+                            for d in contract.dependencies
+                        ),
+                        all_contract_ids=tuple(
+                            c.contract_id for c in contracts
+                        ),
+                        package_name=package_name,
                         allowed_external=allowed_external_imports({
                             "id": contract.contract_id,
                             "specification": contract.specification,
                         }),
                     ).source.strip()
+
                 else:
                     source = worker_source.strip()
+
+
                 if not source or '```' in source:
                     raise GenerationError('Invalid source output')
 
@@ -286,10 +366,25 @@ def selective_generate(
 
             item['elapsed_seconds'] = round(time.perf_counter() - start, 4)
             results.append(item)
-            manifest = {'schema':'cidd.generation-run/0.1','graph_fingerprint':current['fingerprint'],
-                'results':results, 'input_tokens':sum((x.get('input_tokens') or 0) for x in results),
-                'output_tokens':sum((x.get('output_tokens') or 0) for x in results),
-                'token_counts_complete':all(x.get('status') != 'FAILED' for x in results)}
+
+
+            manifest = {
+                "schema": "cidd.generation-run/0.1",
+                "run_id": run_id,
+                "graph_fingerprint": current["fingerprint"],
+                "package_name": package_name,
+                "results": results,
+                "input_tokens": sum(
+                    x.get("input_tokens") or 0 for x in results
+                ),
+                "output_tokens": sum(
+                    x.get("output_tokens") or 0 for x in results
+                ),
+                "token_counts_complete": all(
+                    x.get("status") != "FAILED" for x in results
+                ),
+            }
+
             (run_dir / 'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
             # CIDD LIVE PROGRESS: report completed contract.
             _progress = item

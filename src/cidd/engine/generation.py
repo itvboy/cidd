@@ -13,6 +13,11 @@ from cidd.workers.isolated import IsolatedWorker
 from cidd.providers.base import LLMProvider
 from cidd.engine.integrations import allowed_external_imports
 from cidd.engine.worker_output import extract_worker_source
+from cidd.engine.dart_package import (
+    DartPackageError,
+    resolve_package_name,
+)
+
 
 # Local debugging; never affects the model's input or generated source.
 INCLUDE_DEBUG_CONTEXT = True
@@ -138,10 +143,14 @@ def generate_graph(
     structured: bool = False,
     package_name: str | None = None,
 ) -> dict:    
-    if package_name is not None:
-        if not re.fullmatch(r"[a-z][a-z0-9_]*", package_name):
-            raise GenerationError("Invalid Dart package name")
-        
+    try:
+        package_name = resolve_package_name(
+            graph_path,
+            package_name,
+        )
+    except DartPackageError as exc:
+        raise GenerationError(str(exc)) from exc
+
     contracts = load_verified_graph(graph_path)  # preflight before any LLM usage
     if not contracts:
         raise GenerationError("No contracts to generate")
@@ -216,31 +225,16 @@ def generate_graph(
                 if package_name is not None:
                     _package_name = package_name
                 else:
-                    _pubspec = graph_path.parent.parent / "pubspec.yaml"
-
-                    if _pubspec.is_file():
-                        _name_match = _san_re.search(
-                            r"(?m)^name:\s*([a-z][a-z0-9_]*)\s*$",
-                            _pubspec.read_text(encoding="utf-8"),
+                    if re.search(
+                        r"(?m)^\s*import\s+['\"]",
+                        source_content,
+                    ):
+                        raise GenerationError(
+                            "Missing pubspec.yaml; cannot resolve package imports"
                         )
 
-                        if not _name_match:
-                            raise GenerationError(
-                                "Cannot read Dart package name from pubspec.yaml"
-                            )
+                    _package_name = "cidd_staging"
 
-                        _package_name = _name_match.group(1)
-
-                    else:
-                        if _san_re.search(
-                            r"(?m)^\s*import\s+['\"]",
-                            source_content,
-                        ):
-                            raise GenerationError(
-                                "Missing pubspec.yaml; cannot resolve package imports"
-                            )
-
-                        _package_name = "cidd_staging"
 
                 try:
                     _sanitized = sanitize_dart(
@@ -322,10 +316,25 @@ def generate_graph(
         results.append(entry)
 
         # Persist an incremental manifest even if a later request fails.
-        manifest = {"schema": "cidd.generation-run/0.1",  "run_id": run_id, "graph_fingerprint": fingerprint,
-                    "results": results, "input_tokens": sum(x["input_tokens"] or 0 for x in results),
-                    "output_tokens": sum(x["output_tokens"] or 0 for x in results),
-                    "token_counts_complete": all(x["input_tokens"] is not None and x["output_tokens"] is not None for x in results)}
+        manifest = {
+            "schema": "cidd.generation-run/0.1",
+            "run_id": run_id,
+            "graph_fingerprint": fingerprint,
+            "package_name": package_name,
+            "results": results,
+            "input_tokens": sum(
+                x["input_tokens"] or 0 for x in results
+            ),
+            "output_tokens": sum(
+                x["output_tokens"] or 0 for x in results
+            ),
+            "token_counts_complete": all(
+                x["input_tokens"] is not None
+                and x["output_tokens"] is not None
+                for x in results
+            ),
+        }
+
         (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         # CIDD LIVE PROGRESS: report completed contract.
         _progress = entry
