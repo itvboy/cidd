@@ -28,7 +28,7 @@ class OllamaProvider(LLMProvider):
                 "temperature": 0.0,
                 "seed": 42,
                 "top_k": 1,
-                "num_ctx": 8192
+                "num_ctx": 16384
             },
             "messages": [
                 {"role": "system", "content": system_prompt},
