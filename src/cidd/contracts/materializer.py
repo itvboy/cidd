@@ -13,6 +13,9 @@ from cidd.genome.parser import GenomeError
 from cidd.genome.validator import validate_genome
 from copy import deepcopy
 from cidd.contracts.navigation import screen_route
+from cidd.contracts.presentation_interface import (
+    derive_presentation_interface,
+)
 
 SECTIONS = (("domain", "entities"), ("application", "use_cases"),
             ("infrastructure", "persistence"), ("presentation", "screens"))
@@ -206,20 +209,41 @@ def derive_use_case_interface(
     ))
     return "\n".join(lines)
 
-def _derived_interface(identifier: str, entry: dict, layer: str,
-                       language: str, known_entities: set[str],
-                       repository_names: set[str],
-                       asynchronous: bool = False) -> str | None:
+
+def _derived_interface(
+    identifier: str,
+    entry: dict,
+    layer: str,
+    language: str,
+    known_entities: set[str],
+    repository_names: set[str],
+    asynchronous: bool = False,
+) -> str | None:
+
     if layer == "domain" and isinstance(entry.get("fields"), list):
         return derive_entity_interface(entry, language)
+
     if layer == "application":
-        # Historical genomes may omit output. Do not guess a return type:
-        # preserve the legacy contract unless an explicit public interface exists.
-        # If another contract depends on it, build_graph still requires a
-        # nonempty interface and will fail with the existing actionable error.
+        # Preserve compatibility with historical genomes.
         if "output" not in entry:
             return None
-        return derive_use_case_interface(entry, language, known_entities, repository_names, asynchronous)
+
+        return derive_use_case_interface(
+            entry,
+            language,
+            known_entities,
+            repository_names,
+            asynchronous,
+        )
+
+    if layer == "presentation" and language.lower() == "dart":
+        interface = derive_presentation_interface(
+            identifier,
+            entry.get("depends_on", []),
+        )
+
+        return interface.declaration()
+
     return None
 
 
@@ -647,6 +671,26 @@ def build_graph(genome: dict) -> ContractGraph:
                       "public execute method, parameter types, return type and "
                       "required repository constructor. Do not change synchronous "
                       "methods to Future unless the interface says so.")
+
+        if layer == "presentation" and language.lower() == "dart":
+            skill += (
+                "\n\nSEALED PRESENTATION CONSTRUCTION API:\n"
+                "- Implement specification.interface precisely.\n"
+                "- Preserve the public constructor and parameter names.\n"
+                "- Preserve all declared dependency field types.\n"
+                "- Receive application use cases through the constructor.\n"
+                "- Store and use the injected application dependencies.\n"
+                "- Never instantiate application use cases inside the screen.\n"
+                "- Never instantiate repository implementations or interfaces.\n"
+                "- The deterministic bootstrap owns dependency construction.\n"
+                "- For StatefulWidget implementations, access injected "
+                "dependencies through widget.<parameter_name> from State.\n"
+                "- The public API declaration is a reference, not a "
+                "standalone compilable implementation.\n"
+                "- Extend StatelessWidget or StatefulWidget as appropriate.\n"
+            )
+
+            
         specification = json.dumps(effective_entry, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
         contracts.append(SealedContract(identifier, language, specification,
                                         tuple(dependencies), skill))

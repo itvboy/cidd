@@ -7,6 +7,9 @@ from pathlib import Path
 
 from cidd.engine.sanitizer import _path
 from cidd.contracts.navigation import screen_route
+from cidd.contracts.presentation_interface import (
+    derive_presentation_interface,
+)
 from cidd.engine.integrations import mapbox_configuration
 
 class BootstrapError(ValueError):
@@ -113,8 +116,17 @@ def _bootstrap_flutter_legacy(graph: dict, output: Path, package: str) -> dict:
     ]
 
 
-    for name in usecase_names:
-        lines.append(f'      {_variable(name)}: {name}(repository),')
+    interface = derive_presentation_interface(
+        screen["id"],
+        screen_deps,
+    )
+
+    for parameter in interface.parameters:
+        lines.append(
+            f"      {parameter.parameter_name}: "
+            f"{parameter.type_name}(repository),"
+        )
+
     lines += ['    ),', '  ));', '}', '']
     main = output / 'lib' / 'main.dart'
     if not main.is_file():
@@ -342,28 +354,21 @@ def _bootstrap_flutter_multiscreen(
         "    routes: {",
     ])
 
+
     for route, screen_name in sorted(routes.items()):
-        arguments = []
+        screen = screen_names[screen_name]
 
-        for cid in screen_usecases[screen_name]:
-            usecase_name = _class_name(cid, "application")
-
-            arguments.append(
-                f"{_variable(usecase_name)}: "
-                f"{usecase_name}(repository)"
-            )
-
-        if arguments:
-            constructor = (
-                f"{screen_name}("
-                + ", ".join(arguments)
-                + ")"
-            )
-        else:
-            constructor = f"{screen_name}()"
+        interface = derive_presentation_interface(
+            screen["id"],
+            [
+                dependency["id"]
+                for dependency in screen.get("dependencies", [])
+            ],
+        )
 
         lines.append(
-            f"      '{route}': (context) => {constructor},"
+            f"      '{route}': (context) => "
+            f"{interface.invocation()},"
         )
 
     lines.extend([
@@ -565,10 +570,18 @@ def _bootstrap_flutter_http(
         f"    home: {screen_name}(",
     ]
 
-    for cid in usecases:
-        name = _class_name(cid, "application")
+    interface = derive_presentation_interface(
+        screen["id"],
+        [
+            dependency["id"]
+            for dependency in screen.get("dependencies", [])
+        ],
+    )
+
+    for parameter in interface.parameters:
         lines.append(
-            f"      {_variable(name)}: {name}(repository),"
+            f"      {parameter.parameter_name}: "
+            f"{parameter.type_name}(repository),"
         )
 
     lines.extend([
