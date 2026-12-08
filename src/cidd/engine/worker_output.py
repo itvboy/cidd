@@ -63,6 +63,17 @@ def extract_worker_source(
     for declaration in structured.imports:
         statement = declaration.strip()
 
+        # Normalize unambiguous bare Dart import URIs.
+        # Import authorization remains the sanitizer's responsibility.
+        if re.fullmatch(
+            r"(?:dart:[a-z][a-z0-9_]*|"
+            r"package:[a-z][a-z0-9_]*/"
+            r"(?:[A-Za-z0-9_]+/)*"
+            r"[A-Za-z0-9_]+\.dart);?",
+            statement,
+        ):
+            uri = statement.removesuffix(";")
+            statement = f"import '{uri}';"
         if not re.fullmatch(
             r"""import\s+(['"])[^'"\r\n]+\1"""
             r"""(?:[ \t]+as[ \t]+[A-Za-z_]\w*)?[ \t]*;""",

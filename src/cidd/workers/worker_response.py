@@ -1,4 +1,4 @@
-﻿"""Validated structured responses from isolated LLM workers."""
+"""Validated structured responses from isolated LLM workers."""
 
 from dataclasses import dataclass
 import json

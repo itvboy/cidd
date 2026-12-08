@@ -31,3 +31,70 @@ def test_refuses_unmapped_errors():
 def test_multiline_message():
     text=" error - The argument type 'int?' can't be assigned to the parameter type\n         'int'. - lib\\presentation\\todo_view.dart:149:38 - argument_type_not_assignable\n"
     assert route_feedback(graph(),report(text))['affected_count']==1
+
+def test_routes_passenger_view_error_and_ignores_warnings():
+    sealed_graph = {
+        "fingerprint": "abc",
+        "contracts": [
+            {"id": "presentation.DriverView"},
+            {"id": "presentation.PassengerView"},
+            {"id": "domain.Ride"},
+        ],
+    }
+
+    assembly_report = {
+        "graph_fingerprint": "abc",
+        "contracts": [
+            {
+                "id": "presentation.DriverView",
+                "path": "lib/presentation/driver_view.dart",
+                "status": "ASSEMBLED",
+            },
+            {
+                "id": "presentation.PassengerView",
+                "path": "lib/presentation/passenger_view.dart",
+                "status": "ASSEMBLED",
+            },
+        ],
+        "analyzer": {
+            "status": "FAIL",
+            "stdout": (
+                "warning - Unused field "
+                "- lib\\presentation\\driver_view.dart:47:8 "
+                "- unused_field\n"
+                "error - The named parameter "
+                "'backgroundColor' isn't defined. "
+                "Try correcting the name\n"
+                "- lib\\presentation\\passenger_view.dart:350:7 "
+                "- undefined_named_parameter\n"
+                "info - Deprecated member "
+                "- lib\\presentation\\passenger_view.dart:531:29 "
+                "- deprecated_member_use\n"
+            ),
+        },
+    }
+
+    result = route_feedback(
+        sealed_graph,
+        assembly_report,
+    )
+
+    assert result["affected_count"] == 1
+    assert result["llm_calls"] == 0
+
+    affected = result["affected_contracts"][0]
+
+    assert affected["id"] == "presentation.PassengerView"
+    assert len(affected["diagnostics"]) == 1
+
+    diagnostic = affected["diagnostics"][0]
+
+    assert diagnostic["code"] == "undefined_named_parameter"
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["line"] == 350
+    assert diagnostic["column"] == 7
+
+    assert "backgroundColor" in affected["feedback"]
+    assert "DriverView" not in affected["feedback"]
+    assert "unused_field" not in affected["feedback"]
+    assert "deprecated_member_use" not in affected["feedback"]

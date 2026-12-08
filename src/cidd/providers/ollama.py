@@ -69,4 +69,5 @@ class OllamaProvider(LLMProvider):
             output_tokens=result.get("eval_count"),
             model=result.get("model", self.model),
             duration_ns=result.get("total_duration"),
+            done_reason=result.get("done_reason"),
         )

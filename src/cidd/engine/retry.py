@@ -12,7 +12,12 @@ import re
 import shutil
 import time
 
-from cidd.engine.generation import load_verified_graph, GenerationError
+from cidd.engine.generation import (
+    load_verified_graph,
+    GenerationError,
+    PromptRecordingProvider,
+)
+
 from cidd.engine.selective import verified_snapshot, signature, _source_path
 from cidd.engine.feedback import route_feedback
 from cidd.engine.sanitizer import sanitize_dart
@@ -21,6 +26,11 @@ from cidd.providers.factory import create_provider
 from cidd.engine.assembly import assemble
 from cidd.providers.base import LLMProvider, LLMResponse
 from cidd.engine.integrations import allowed_external_imports
+from cidd.engine.worker_output import extract_worker_source
+
+from cidd.workers.response_schema import (
+    WORKER_RESPONSE_SCHEMA,
+)
 
 def _json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
@@ -86,6 +96,7 @@ def retry_once(
     architecture_feedback_path: Path | None = None,
     run_id: str | None = None,
     analyze: bool = True,
+    structured: bool = False,
 ):
     contracts = load_verified_graph(graph_path)
     graph = _json(graph_path)
@@ -123,6 +134,14 @@ def retry_once(
     if not package_match:
         raise GenerationError('Project pubspec.yaml with valid package name required')
     package = package_match.group(1)
+    previous_package = previous_manifest.get("package_name")
+
+    if previous_package is not None and previous_package != package:
+        raise GenerationError(
+            "Feedback retry requires the same Dart package "
+            "as the original generation run"
+        )
+
     run_id = run_id or datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     if not re.fullmatch(r'[A-Za-z0-9_-]+', run_id):
         raise GenerationError('Unsafe run ID')
@@ -138,8 +157,14 @@ def retry_once(
         item: dict[str, object] = dict(id=cid, status='FAILED', decision='FEEDBACK_RETRY' if cid in affected else 'UNCHANGED',
                     contract_hash=signature(next(c for c in graph['contracts'] if c['id'] == cid)),
                     input_tokens=0, output_tokens=0, elapsed_seconds=0.0)
+
         start = time.perf_counter()
-        response = None
+        recorder = None
+
+        if cid in affected:
+            item["input_tokens"] = None
+            item["output_tokens"] = None
+
         try:
             if cid not in affected:
                 old_entry = prev.get(cid, {})
@@ -155,11 +180,36 @@ def retry_once(
                 dest.write_bytes(data)
                 item.update(status='REUSED', origin_run=run_path.name, origin_path=old_rel.as_posix())
             else:
-                response = IsolatedWorker(FeedbackProvider(provider, affected[cid])).generate(contract).response
+                recorder = PromptRecordingProvider(
+                    FeedbackProvider(provider, affected[cid])
+                )
+
+                recorder.response_path = (
+                    target_run
+                    / "responses"
+                    / f"{cid}.raw.txt"
+                )
+
+                worker_result = IsolatedWorker(
+                    recorder,
+                    structured=structured,
+                    package_name=package,
+                ).generate(contract)
+
+                response = worker_result.response
+
                 item['input_tokens'] = response.input_tokens
                 item['output_tokens'] = response.output_tokens
+
+                source = extract_worker_source(
+                    worker_result,
+                    contract,
+                    require_structured=structured,
+                )
+
+
                 if contract.language.lower() == 'dart':
-                    source = sanitize_dart(response.content, contract_id=cid,
+                    source = sanitize_dart(source, contract_id=cid,
                         dependencies=tuple(d.contract_id for d in contract.dependencies),
                         all_contract_ids=tuple(c.contract_id for c in contracts), package_name=package,
                         allowed_external=allowed_external_imports({
@@ -168,28 +218,64 @@ def retry_once(
                         }),
                     ).source
                 else:
-                    source = response.content.strip() + '\n'
+                    source = source.strip() + '\n'
                 if not source.strip() or '```' in source:
                     raise GenerationError('Empty or ambiguous LLM output')
                 dest.write_text(source, encoding='utf-8')
                 item['status'] = 'GENERATED'
             item['path'] = rel.as_posix()
             item['source_sha256'] = hashlib.sha256(dest.read_bytes()).hexdigest()
+
         except Exception as exc:
-            item['error'] = f'{type(exc).__name__}: {exc}'
-            if response is not None:
-                failure = target_run / 'failed' / rel.parent / (rel.stem + '.raw.txt')
-                failure.parent.mkdir(parents=True, exist_ok=True)
-                failure.write_text(response.content, encoding='utf-8')
-                item['raw_response_path'] = failure.relative_to(target_run).as_posix()
+            item["error"] = f"{type(exc).__name__}: {exc}"
+
         finally:
-            item['elapsed_seconds'] = round(time.perf_counter() - start, 4)
+            if recorder is not None:
+                if recorder.response is not None:
+                    item["input_tokens"] = (
+                        recorder.response.input_tokens
+                    )
+
+                    item["output_tokens"] = (
+                        recorder.response.output_tokens
+                    )
+
+                    item["done_reason"] = recorder.response.done_reason
+                    item["model"] = recorder.response.model
+                    item["duration_ns"] = recorder.response.duration_ns
+
+                raw_path = recorder.response_path
+
+                if raw_path is not None and raw_path.is_file():
+                    item["raw_response_path"] = (
+                        raw_path.relative_to(target_run).as_posix()
+                    )
+
+                    item["raw_response_sha256"] = hashlib.sha256(
+                        raw_path.read_bytes()
+                    ).hexdigest()
+
+            item["elapsed_seconds"] = round(
+                time.perf_counter() - start,
+                4,
+            )
+
             results.append(item)
+
     manifest = dict(schema='cidd.generation-run/0.1', graph_fingerprint=graph['fingerprint'],
         results=results, input_tokens=sum(x['input_tokens'] or 0 for x in results),
         output_tokens=sum(x['output_tokens'] or 0 for x in results),
-        token_counts_complete=all(x['status'] != 'FAILED' for x in results),
+
+        token_counts_complete=all(
+            x["input_tokens"] is not None
+            and x["output_tokens"] is not None
+            for x in results
+        ),
+
         feedback_source=str(architecture_feedback_path or report_path), retry_attempt=1)
+    manifest["package_name"] = package
+    manifest["structured"] = structured
+    manifest["run_id"] = run_id
     (target_run / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
     assembly_result = None
     if all(x['status'] != 'FAILED' for x in results):
@@ -206,13 +292,38 @@ def main():
     p.add_argument('--model', required=True)
     p.add_argument('--report', type=Path)
     p.add_argument('--architecture-feedback', type=Path)
+    p.add_argument(
+        '--structured',
+        action='store_true',
+        help='Use the structured worker response protocol',
+    )
+
     args = p.parse_args()
     if bool(args.report) == bool(args.architecture_feedback):
         p.error(
             "Specify exactly one of --report or --architecture-feedback"
         )
 
-    result = retry_once(args.graph, args.run, args.report, args.output, args.project, create_provider(model=args.model), architecture_feedback_path=args.architecture_feedback)
+    result = retry_once(
+        args.graph,
+        args.run,
+        args.report,
+        args.output,
+        args.project,
+        create_provider(
+            provider="ollama",
+            model=args.model,
+            response_schema=(
+                WORKER_RESPONSE_SCHEMA
+                if args.structured
+                else None
+            ),
+        ),
+
+        architecture_feedback_path=args.architecture_feedback,
+        structured=args.structured,
+    )
+
     for e in result['manifest']['results']:
         print(e['status'], e['id'], e['decision'], e.get('error',''))
     print('New run:', result['run_dir'])

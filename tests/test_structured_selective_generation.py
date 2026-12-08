@@ -16,6 +16,7 @@ class RecordingStructuredProvider(LLMProvider):
     def __init__(self, *, revision=1, invalid=False):
         self.calls = []
         self.responses = {}
+        self.prompts = {}
         self.revision = revision
         self.invalid = invalid
 
@@ -28,6 +29,11 @@ class RecordingStructuredProvider(LLMProvider):
         )
 
         self.calls.append(contract_id)
+
+        self.prompts[contract_id] = {
+            "system": system_prompt,
+            "user": user_prompt,
+        }
 
         name = contract_id.split(".", 1)[1]
 
@@ -652,4 +658,114 @@ def test_legacy_manifest_import_compatibility(
 
     assert provider.calls == []
 
+    assert snapshot_files(baseline) == original_files
+
+@pytest.mark.parametrize(
+    "package_name",
+    ("taxicat_mobile", "radar_botanero"),
+)
+def test_full_generation_propagates_package_to_worker(
+    tmp_path,
+    package_name,
+):
+    graph_path = make_graph(tmp_path)
+
+    # Require explicit package resolution.
+    (tmp_path / "pubspec.yaml").unlink()
+
+    provider = RecordingStructuredProvider()
+
+    report = generate_graph(
+        graph_path,
+        tmp_path / "baseline",
+        provider,
+        structured=True,
+        package_name=package_name,
+    )
+
+    assert report["package_name"] == package_name
+
+    assert len(provider.calls) == 2
+
+    assert all(
+        entry["status"] == "GENERATED"
+        for entry in report["results"]
+    )
+
+    for contract_id in provider.calls:
+        prompt = provider.prompts[contract_id]["user"]
+
+        assert (
+            f"DART PACKAGE NAME: {package_name}"
+            in prompt
+        )
+
+        assert "DART IMPORT MAPPINGS:" in prompt
+
+        mappings = prompt.split(
+            "DART IMPORT MAPPINGS:",
+            1,
+        )[1].strip()
+
+        assert mappings == "None"
+
+
+@pytest.mark.parametrize(
+    "package_source",
+    ("explicit", "pubspec", "manifest"),
+)
+def test_selective_propagates_package_to_worker(
+    tmp_path,
+    package_source,
+):
+    graph_path, baseline = make_baseline(tmp_path)
+
+    original_files = snapshot_files(baseline)
+
+    provider = RecordingStructuredProvider(
+        revision=2,
+    )
+
+    kwargs = {}
+
+    if package_source == "explicit":
+        (tmp_path / "pubspec.yaml").unlink()
+        kwargs["package_name"] = "selective_test"
+
+    elif package_source == "manifest":
+        (tmp_path / "pubspec.yaml").unlink()
+
+    report = selective_generate(
+        graph_path,
+        baseline,
+        tmp_path / "selective",
+        provider,
+        structured=True,
+        force_contracts={"domain.Todo"},
+        **kwargs,
+    )
+
+    assert report["package_name"] == "selective_test"
+
+    assert provider.calls == ["domain.Todo"]
+
+    prompt = provider.prompts["domain.Todo"]["user"]
+
+    assert "DART PACKAGE NAME: selective_test" in prompt
+    assert "DART IMPORT MAPPINGS:" in prompt
+
+    entries = {
+        entry["id"]: entry
+        for entry in report["results"]
+    }
+
+    assert entries["domain.Todo"]["status"] == "GENERATED"
+    assert entries["domain.Category"]["status"] == "REUSED"
+
+    assert "domain.Category" not in provider.prompts
+
+    assert entries["domain.Category"]["input_tokens"] == 0
+    assert entries["domain.Category"]["output_tokens"] == 0
+
+    # The baseline must remain completely unchanged.
     assert snapshot_files(baseline) == original_files

@@ -1,4 +1,4 @@
-﻿"""Stateless invocation. No tools, no repository, no arbitrary file access."""
+"""Stateless invocation. No tools, no repository, no arbitrary file access."""
 
 from dataclasses import dataclass
 
@@ -22,9 +22,11 @@ class IsolatedWorker:
         self,
         provider: LLMProvider,
         structured: bool = False,
+        package_name: str | None = None,
     ) -> None:
         self._provider = provider
         self._structured = structured
+        self._package_name = package_name
 
     def generate(self, contract: SealedContract) -> WorkerResult:
         if not isinstance(contract, SealedContract):
@@ -102,6 +104,35 @@ Return only valid source code, without Markdown or explanations.
             )
         else:
             parts.append("None")
+
+        # Derive canonical imports from direct dependencies.
+        # Never expose the complete project graph to the worker.
+        if (
+            contract.language.lower() == "dart"
+            and self._package_name is not None
+        ):
+            from cidd.engine.sanitizer import _path
+
+            parts.append(
+                "DART PACKAGE NAME: "
+                + self._package_name
+            )
+
+            parts.append("DART IMPORT MAPPINGS:")
+
+            if contract.dependencies:
+                for dependency in contract.dependencies:
+                    uri = _path(
+                        dependency.contract_id,
+                        self._package_name,
+                    )
+
+                    parts.append(
+                        f"[{dependency.contract_id}]\n"
+                        f"import '{uri}';"
+                    )
+            else:
+                parts.append("None")
 
         # Invoke the provider.
         response = self._provider.generate(

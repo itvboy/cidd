@@ -1,4 +1,4 @@
-﻿"""Graph-verified generation into a staging area. Never alters application sources."""
+"""Graph-verified generation into a staging area. Never alters application sources."""
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
@@ -177,6 +177,7 @@ def generate_graph(
     worker = IsolatedWorker(
         recorder,
         structured=structured,
+        package_name=package_name,
     )
 
     results = []

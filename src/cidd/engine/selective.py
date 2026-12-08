@@ -1,4 +1,4 @@
-﻿"""Provenance-checked CIDD selective generation (experimental CLI).
+"""Provenance-checked CIDD selective generation (experimental CLI).
 
 python -m cidd.engine.selective --graph .cidd/contract-graph.json \
     --reuse-run .cidd/generated-runs/BASELINE --output .cidd/generated-runs
@@ -176,6 +176,7 @@ def selective_generate(
     worker = IsolatedWorker(
         recording_provider,
         structured=structured,
+        package_name=package_name,
     )
 
     results = []

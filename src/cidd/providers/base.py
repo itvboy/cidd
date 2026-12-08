@@ -10,6 +10,7 @@ class LLMResponse:
     output_tokens: int | None = None
     model: str | None = None
     duration_ns: int | None = None
+    done_reason: str | None = None
 
 
 class LLMProviderError(RuntimeError):
