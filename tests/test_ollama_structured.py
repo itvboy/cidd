@@ -126,5 +126,5 @@ def test_ollama_preserves_termination_metadata(done_reason):
     assert request["options"]["temperature"] == 0.0
     assert request["options"]["seed"] == 42
     assert request["options"]["top_k"] == 1
-    assert request["options"]["num_ctx"] == 16384
+    assert request["options"]["num_ctx"] == 32768
     assert "tools" not in request

@@ -4,6 +4,7 @@ python -m cidd.engine.selective --graph .cidd/contract-graph.json \
     --reuse-run .cidd/generated-runs/BASELINE --output .cidd/generated-runs
 """
 from __future__ import annotations
+from cidd.engine.progress import contract_progress
 import argparse
 import hashlib
 import json
@@ -288,7 +289,9 @@ def selective_generate(
                             / f"{cid}.raw.txt"
                         )
 
-                        result = worker.generate(contract)
+                        with contract_progress(len(results) + 1, len(contracts), cid,
+                                               attempt=settings.number if settings else 1, started=start):
+                            result = worker.generate(contract)
                         response = result.response
 
                         item['input_tokens'] = response.input_tokens
@@ -458,7 +461,7 @@ def selective_generate(
             # CIDD LIVE PROGRESS: report completed contract.
             _progress = item
             _tokens = (_progress.get('input_tokens') or 0) + (_progress.get('output_tokens') or 0)
-            print(f"[{len(results):02d}/{len(contracts):02d}] {_progress['status']:<9} {_progress['id']:<40} {_tokens:,} tokens", flush=True)
+            print(f"[{len(results):02d}/{len(contracts):02d}] {_progress['status']:<9} {_progress['id']:<40} {_tokens:,} tokens | {_progress['elapsed_seconds']:.2f}s", flush=True)
     return {**manifest, 'run_dir':str(run_dir)}
 
 

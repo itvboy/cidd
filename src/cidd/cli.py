@@ -1,6 +1,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 import time
 
@@ -9,13 +10,23 @@ from cidd.contracts.materializer import build_graph, write_graph
 from cidd.contracts.expander import expand_repository_contracts
 from cidd.providers.factory import create_provider
 from cidd.providers.base import LLMProviderError
-from cidd.engine.generation import generate_graph, GenerationError
+from cidd.engine.generation import generate_graph, GenerationError, load_verified_graph
 from cidd.genome.parser import GenomeError, load_genome
 from cidd.genome.validator import validate_genome
 from cidd.engine.assembly import assemble, AssemblyError
 from cidd.workers.response_schema import WORKER_RESPONSE_SCHEMA
-from cidd.engine.selective import selective_generate
+from cidd.engine.selective import selective_generate, verified_snapshot, plan
 from cidd.engine.retry_policy import RetryPolicy, AttemptSettings
+
+def positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected a positive number of seconds") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("Expected a positive finite number of seconds")
+    return seconds
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -76,6 +87,13 @@ def main() -> None:
         default="ollama",
     )
     generate_command.add_argument("--model", default=None)
+    generate_command.add_argument("--timeout", type=positive_seconds, default=None,
+                                  help="Provider socket timeout in seconds (Ollama default: 900)")
+    generate_command.add_argument("--warmup", action="store_true",
+                                  help="Preload the Ollama model before generation")
+    generate_command.add_argument("--warmup-timeout", type=positive_seconds, default=None,
+                                  help="Ollama preload socket timeout (default: 900 seconds)")
+
     generate_command.add_argument(
         "--structured",
         action="store_true",
@@ -277,7 +295,18 @@ def main() -> None:
                 if snapshot is not None:
                     parser.error("--auto-retry does not support snapshots; use --force or --reuse-run")
 
+            if args.provider != "ollama" and (args.warmup or args.warmup_timeout is not None):
+                parser.error("Model warm-up requires Ollama")
+            if args.warmup_timeout is not None and not args.warmup:
+                parser.error("--warmup-timeout requires --warmup")
+
             provider_options = {}
+            if args.timeout is not None:
+                provider_options["timeout"] = args.timeout
+            if args.warmup:
+                provider_options["keep_alive"] = "30m"
+                if args.warmup_timeout is not None:
+                    provider_options["warmup_timeout"] = args.warmup_timeout
 
             if args.structured:
                 provider_options["response_schema"] = WORKER_RESPONSE_SCHEMA
@@ -305,6 +334,26 @@ def main() -> None:
                 raise ValueError(
                     "--package-name is not supported with snapshots yet"
                 )
+
+            warmup_seconds = None
+            if args.warmup:
+                # Validate graph and reuse provenance before allocating model resources.
+                if not load_verified_graph(args.graph):
+                    raise GenerationError("No contracts to generate")
+                if args.reuse_run is not None:
+                    old = verified_snapshot(args.reuse_run)
+                    current = json.loads(args.graph.read_text(encoding="utf-8"))
+                    previous = json.loads((args.reuse_run / "manifest.json").read_text(encoding="utf-8"))
+                    plan(current, old, previous, force_contracts=set(args.regenerate or ()))
+                if snapshot is not None and not snapshot.is_dir():
+                    raise GenerationError(f"Missing snapshot: {snapshot}")
+                print(f"Provider: {args.provider}", flush=True)
+                print(f"Model: {provider.model}", flush=True)
+                print(f"Context: {provider.num_ctx:,} tokens", flush=True)
+                print(f"Generation timeout: {provider.timeout:g}s", flush=True)
+                print("[INIT] Loading model into memory...", flush=True)
+                warmup_seconds = provider.warmup()
+                print(f"[READY] Model ready in {warmup_seconds:.2f}s", flush=True)
 
             if args.reuse_run is not None:
                 report = selective_generate(
@@ -353,6 +402,21 @@ def main() -> None:
             )
 
             manifest["generation_mode"] = mode
+            # Settings for this invocation, not provenance of reused source files.
+            manifest["provider"] = args.provider
+            model = getattr(provider, "model", None)
+            manifest["model"] = model if isinstance(model, str) else args.model
+            manifest["generation_configuration"] = {
+                "structured": args.structured,
+                "auto_retry": args.auto_retry,
+                "warmup": args.warmup,
+                **{key: getattr(provider, key) for key in (
+                    "timeout", "warmup_timeout", "keep_alive", "temperature", "seed",
+                    "top_k", "num_ctx", "think", "reasoning_effort", "max_output_tokens"
+                ) if isinstance(getattr(provider, key, None), (str, int, float, bool))},
+            }
+            if args.warmup:
+                manifest["model_warmup_seconds"] = warmup_seconds
 
             manifest_path.write_text(
                 json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
@@ -361,7 +425,7 @@ def main() -> None:
 
             print(f"Generation mode: {mode}")
 
-        except (GenerationError, OSError, ValueError) as error:
+        except (GenerationError, LLMProviderError, OSError, ValueError) as error:
             print(f"[FAIL] {error}")
             raise SystemExit(1) from error
 

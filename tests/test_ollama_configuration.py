@@ -27,7 +27,7 @@ def test_reasoning_preserves_schema_and_default_settings():
     payload, _ = capture_payload(provider)
     assert payload["think"] is True
     assert payload["format"] == WORKER_RESPONSE_SCHEMA
-    assert payload["options"] == {"temperature": 0.0, "seed": 42, "top_k": 1, "num_ctx": 16384}
+    assert payload["options"] == {"temperature": 0.0, "seed": 42, "top_k": 1, "num_ctx": 32768}
 
 
 def test_reasoning_configuration_is_instance_local():

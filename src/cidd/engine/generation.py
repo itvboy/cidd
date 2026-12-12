@@ -1,5 +1,6 @@
 """Graph-verified generation into a staging area. Never alters application sources."""
 from __future__ import annotations
+from cidd.engine.progress import contract_progress
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib
@@ -226,7 +227,9 @@ def generate_graph(
             )
 
             try:
-                result = worker.generate(contract)
+                with contract_progress(len(results) + 1, len(contracts), contract.contract_id,
+                                       attempt=settings.number if settings else 1, started=contract_start):
+                    result = worker.generate(contract)
                 response = result.response
 
                 from cidd.engine.worker_output import extract_worker_source
@@ -396,5 +399,5 @@ def generate_graph(
         # CIDD LIVE PROGRESS: report completed contract.
         _progress = entry
         _tokens = (_progress.get('input_tokens') or 0) + (_progress.get('output_tokens') or 0)
-        print(f"[{len(results):02d}/{len(contracts):02d}] {_progress['status']:<9} {_progress['id']:<40} {_tokens:,} tokens", flush=True)
+        print(f"[{len(results):02d}/{len(contracts):02d}] {_progress['status']:<9} {_progress['id']:<40} {_tokens:,} tokens | {_progress['elapsed_seconds']:.2f}s", flush=True)
     return {**manifest, "run_dir": str(run_dir)}
