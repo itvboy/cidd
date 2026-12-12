@@ -11,6 +11,11 @@ from datetime import datetime
 from cidd.contracts.sealed import ContractDependency, SealedContract
 from cidd.workers.isolated import IsolatedWorker
 from cidd.providers.base import LLMProvider
+from cidd.engine.retry_policy import RetryPolicy, FailureKind
+from cidd.engine.attempt_metrics import failure_kind, summarize_attempts
+from cidd.engine.generation_feedback import build_generation_feedback, SourceFormatError
+from typing import Callable
+from cidd.engine.retry_policy import AttemptSettings
 from cidd.engine.integrations import allowed_external_imports
 from cidd.engine.worker_output import extract_worker_source
 from cidd.engine.dart_package import (
@@ -31,8 +36,11 @@ class PromptRecordingProvider(LLMProvider):
         self.messages: tuple[str, str] | None = None
         self.response_path: Path | None = None
         self.response = None
+        self.feedback: str | None = None
 
     def generate(self, system_prompt: str, user_prompt: str):
+        if self.feedback is not None:
+            user_prompt += "\n\nVALIDATION FEEDBACK:\n" + self.feedback
         self.messages = (system_prompt, user_prompt)
         self.response = None
 
@@ -142,7 +150,11 @@ def generate_graph(
     *,
     structured: bool = False,
     package_name: str | None = None,
+    retry_policy: RetryPolicy | None = None,
+    attempt_provider: Callable[[AttemptSettings], LLMProvider] | None = None,
 ) -> dict:    
+    if (retry_policy is None) != (attempt_provider is None):
+        raise GenerationError("retry_policy and attempt_provider must be supplied together")
     try:
         package_name = resolve_package_name(
             graph_path,
@@ -191,129 +203,172 @@ def generate_graph(
         start = time.perf_counter()
         entry = {"id": contract.contract_id, "status": "FAILED", "input_tokens": None,
                  "output_tokens": None, "elapsed_seconds": None}
-        recorder.messages = None
-        recorder.response = None
+        settings = retry_policy.first_attempt() if retry_policy else None
+        feedback = None
+        history = []
+        contract_start = start
+        while True:
+            failure = None
+            start = time.perf_counter()
+            if settings is not None:
+                entry = {"id": contract.contract_id, "status": "FAILED", "input_tokens": None,
+                         "output_tokens": None, "elapsed_seconds": None}
+                recorder = PromptRecordingProvider(attempt_provider(settings))
+                recorder.feedback = feedback
+                worker = IsolatedWorker(recorder, structured=structured, package_name=package_name)
+            recorder.messages = None
+            recorder.response = None
 
-        recorder.response_path = (
-            run_dir
-            / "responses"
-            / f"{contract.contract_id}.raw.txt"
-        )
-
-        try:
-            result = worker.generate(contract)
-            response = result.response
-
-            from cidd.engine.worker_output import extract_worker_source
-
-            source_content = extract_worker_source(
-                result,
-                contract,
-                require_structured=structured,
+            recorder.response_path = (
+                run_dir
+                / "responses"
+                / f"{contract.contract_id}.raw.txt"
             )
 
-            entry["input_tokens"] = response.input_tokens
-            entry["output_tokens"] = response.output_tokens
-            entry["elapsed_seconds"] = round(time.perf_counter() - start, 4)
-            # Deterministic normalization before format validation and staging write.
-            if contract.language.lower() == "dart":
-                from cidd.engine.sanitizer import sanitize_dart, SanitizationError
-                import json as _san_json
-                import re as _san_re
+            try:
+                result = worker.generate(contract)
+                response = result.response
 
-                _all_ids = tuple(c.contract_id for c in contracts)
+                from cidd.engine.worker_output import extract_worker_source
 
-                if package_name is not None:
-                    _package_name = package_name
-                else:
-                    if re.search(
-                        r"(?m)^\s*import\s+['\"]",
-                        source_content,
-                    ):
-                        raise GenerationError(
-                            "Missing pubspec.yaml; cannot resolve package imports"
-                        )
-
-                    _package_name = "cidd_staging"
-
-
-                try:
-                    _sanitized = sanitize_dart(
-                        source_content,
-                        contract_id=contract.contract_id,
-                        dependencies=tuple(d.contract_id for d in contract.dependencies),
-                        all_contract_ids=_all_ids,
-                        package_name=_package_name,
-                        allowed_external=allowed_external_imports({
-                            "id": contract.contract_id,
-                            "specification": contract.specification,
-                        }),
-                    )
-                except SanitizationError as exc:
-                    # A sanitization failure is still a rejected model response.
-                    # Preserve it for observability before marking FAILED.
-                    _layer, _name = contract.contract_id.split(".", 1)
-                    _raw_path = run_dir / "failed" / _layer / (_name + ".raw.txt")
-                    _raw_path.parent.mkdir(parents=True, exist_ok=True)
-                    _raw_path.write_text(response.content, encoding="utf-8")
-                    entry["raw_response_path"] = _raw_path.relative_to(run_dir).as_posix()
-                    raise GenerationError(f"Sanitization failed for {contract.contract_id}: {exc}") from exc
-                entry["markdown_removed"] = _sanitized.markdown_removed
-                entry["imports_rewritten"] = _sanitized.imports_rewritten
-                source = _sanitized.source.strip()
-            else:
-                source = source_content.strip()
-            
-            if not source or source.startswith("```") or "```" in source:
-                # Preserve exactly what the provider returned, before rejecting it.
-                layer, name = contract.contract_id.split(".", 1)
-                raw_path = run_dir / "failed" / layer / (name + ".raw.txt")
-                raw_path.parent.mkdir(parents=True, exist_ok=True)
-                raw_path.write_text(response.content, encoding="utf-8")
-                entry["raw_response_path"] = raw_path.relative_to(run_dir).as_posix()
-                if recorder is not None and recorder.messages is not None:
-                    prompt_path = run_dir / "failed" / layer / (name + ".prompts.txt")
-                    prompt_path.write_text(
-                        "------- PROMPT USED -------\n" + recorder.messages[0]
-                        + "\n------- CONTEXT USED -------\n" + recorder.messages[1],
-                        encoding="utf-8",
-                    )
-                    entry["prompt_path"] = prompt_path.relative_to(run_dir).as_posix()
-                raise GenerationError(f"Model returned empty or fenced output for {contract.contract_id}")
-            layer, name = contract.contract_id.split(".", 1)
-            destination = run_dir / layer / (name + _EXT[contract.language.lower()])
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_text(source + "\n", encoding="utf-8")
-            if INCLUDE_DEBUG_CONTEXT:
-                if recorder is None or recorder.messages is None:
-                    raise GenerationError("Debug prompt capture was unavailable")
-                debug_destination = run_dir / "debug" / layer / (name + _EXT[contract.language.lower()])
-                debug_destination.parent.mkdir(parents=True, exist_ok=True)
-                debug_destination.write_text(
-                    debug_source(source, recorder.messages, contract.language), encoding="utf-8"
+                source_content = extract_worker_source(
+                    result,
+                    contract,
+                    require_structured=structured,
                 )
-                entry["debug_path"] = debug_destination.relative_to(run_dir).as_posix()
-            entry["status"] = "GENERATED"  # not validated, compiled, or accepted
-            entry["path"] = destination.relative_to(run_dir).as_posix()
-            entry["source_sha256"] = hashlib.sha256(
-                destination.read_bytes()
-            ).hexdigest()
+
+                entry["input_tokens"] = response.input_tokens
+                entry["output_tokens"] = response.output_tokens
+                entry["elapsed_seconds"] = round(time.perf_counter() - start, 4)
+                # Deterministic normalization before format validation and staging write.
+                if contract.language.lower() == "dart":
+                    from cidd.engine.sanitizer import sanitize_dart, SanitizationError
+                    import json as _san_json
+                    import re as _san_re
+
+                    _all_ids = tuple(c.contract_id for c in contracts)
+
+                    if package_name is not None:
+                        _package_name = package_name
+                    else:
+                        if re.search(
+                            r"(?m)^\s*import\s+['\"]",
+                            source_content,
+                        ):
+                            raise GenerationError(
+                                "Missing pubspec.yaml; cannot resolve package imports"
+                            )
+
+                        _package_name = "cidd_staging"
 
 
-        except Exception as error:
-            entry["elapsed_seconds"] = round(
-                time.perf_counter() - start, 4
-            )
-            entry["error"] = f"{type(error).__name__}: {error}"
+                    try:
+                        _sanitized = sanitize_dart(
+                            source_content,
+                            contract_id=contract.contract_id,
+                            dependencies=tuple(d.contract_id for d in contract.dependencies),
+                            all_contract_ids=_all_ids,
+                            package_name=_package_name,
+                            allowed_external=allowed_external_imports({
+                                "id": contract.contract_id,
+                                "specification": contract.specification,
+                            }),
+                        )
+                    except SanitizationError as exc:
+                        # A sanitization failure is still a rejected model response.
+                        # Preserve it for observability before marking FAILED.
+                        _layer, _name = contract.contract_id.split(".", 1)
+                        _raw_path = run_dir / "failed" / _layer / (_name + ".raw.txt")
+                        _raw_path.parent.mkdir(parents=True, exist_ok=True)
+                        _raw_path.write_text(response.content, encoding="utf-8")
+                        entry["raw_response_path"] = _raw_path.relative_to(run_dir).as_posix()
+                        raise GenerationError(f"Sanitization failed for {contract.contract_id}: {exc}") from exc
+                    entry["markdown_removed"] = _sanitized.markdown_removed
+                    entry["imports_rewritten"] = _sanitized.imports_rewritten
+                    source = _sanitized.source.strip()
+                else:
+                    source = source_content.strip()
+            
+                if not source or source.startswith("```") or "```" in source:
+                    # Preserve exactly what the provider returned, before rejecting it.
+                    layer, name = contract.contract_id.split(".", 1)
+                    raw_path = run_dir / "failed" / layer / (name + ".raw.txt")
+                    raw_path.parent.mkdir(parents=True, exist_ok=True)
+                    raw_path.write_text(response.content, encoding="utf-8")
+                    entry["raw_response_path"] = raw_path.relative_to(run_dir).as_posix()
+                    if recorder is not None and recorder.messages is not None:
+                        prompt_path = run_dir / "failed" / layer / (name + ".prompts.txt")
+                        prompt_path.write_text(
+                            "------- PROMPT USED -------\n" + recorder.messages[0]
+                            + "\n------- CONTEXT USED -------\n" + recorder.messages[1],
+                            encoding="utf-8",
+                        )
+                        entry["prompt_path"] = prompt_path.relative_to(run_dir).as_posix()
+                    raise GenerationError(f"Model returned empty or fenced output for {contract.contract_id}") from SourceFormatError()
+                layer, name = contract.contract_id.split(".", 1)
+                destination = run_dir / layer / (name + _EXT[contract.language.lower()])
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(source + "\n", encoding="utf-8")
+                if INCLUDE_DEBUG_CONTEXT:
+                    if recorder is None or recorder.messages is None:
+                        raise GenerationError("Debug prompt capture was unavailable")
+                    debug_destination = run_dir / "debug" / layer / (name + _EXT[contract.language.lower()])
+                    debug_destination.parent.mkdir(parents=True, exist_ok=True)
+                    debug_destination.write_text(
+                        debug_source(source, recorder.messages, contract.language), encoding="utf-8"
+                    )
+                    entry["debug_path"] = debug_destination.relative_to(run_dir).as_posix()
+                entry["status"] = "GENERATED"  # not validated, compiled, or accepted
+                entry["path"] = destination.relative_to(run_dir).as_posix()
+                entry["source_sha256"] = hashlib.sha256(
+                    destination.read_bytes()
+                ).hexdigest()
 
-        if recorder.response is not None:
-            entry["input_tokens"] = recorder.response.input_tokens
-            entry["output_tokens"] = recorder.response.output_tokens
 
-        if recorder.response_path.is_file():
-            entry["raw_response_path"] = (
-                recorder.response_path.relative_to(run_dir).as_posix()
-            )
+            except Exception as error:
+                failure = error
+                entry["elapsed_seconds"] = round(
+                    time.perf_counter() - start, 4
+                )
+                entry["error"] = f"{type(error).__name__}: {error}"
+
+            if recorder.response is not None:
+                entry["input_tokens"] = recorder.response.input_tokens
+                entry["output_tokens"] = recorder.response.output_tokens
+
+            if recorder.response_path.is_file():
+                entry["raw_response_path"] = (
+                    recorder.response_path.relative_to(run_dir).as_posix()
+                )
+            if settings is None:
+                break
+            diagnostic = build_generation_feedback(failure) if failure is not None else None
+            if isinstance(failure, GenerationError) and failure.__cause__ is not None:
+                diagnostic = build_generation_feedback(failure.__cause__)
+            attempt = {"number": settings.number, "think": settings.think,
+                       "status": entry["status"], "input_tokens": entry["input_tokens"],
+                       "output_tokens": entry["output_tokens"],
+                       "elapsed_seconds": entry["elapsed_seconds"]}
+            attempt["failure_kind"] = failure_kind(failure, diagnostic)
+            if diagnostic is not None:
+                attempt["feedback_code"] = diagnostic.code.value
+            if recorder.response_path.is_file():
+                archive = run_dir / "attempts" / contract.contract_id / f"{settings.number}.raw.txt"
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                _snapshot_shutil.copyfile(recorder.response_path, archive)
+                attempt["raw_response_path"] = archive.relative_to(run_dir).as_posix()
+            history.append(attempt)
+            next_settings = retry_policy.after_failure(settings.number, FailureKind.VALIDATION) if diagnostic and entry["status"] == "FAILED" else None
+            if next_settings is None:
+                entry["attempts"] = history
+                for key in ("input_tokens", "output_tokens"):
+                    entry[key] = sum(a[key] for a in history) if all(a[key] is not None for a in history) else None
+                entry["elapsed_seconds"] = round(time.perf_counter() - contract_start, 4)
+                break
+            # Do not let the next attempt inherit response data or a failed artifact.
+            recorder.response_path.unlink(missing_ok=True)
+            feedback = diagnostic.message
+            settings = next_settings
         results.append(entry)
 
         # Persist an incremental manifest even if a later request fails.
@@ -323,6 +378,7 @@ def generate_graph(
             "graph_fingerprint": fingerprint,
             "package_name": package_name,
             "results": results,
+            "attempt_metrics": summarize_attempts(results),
             "input_tokens": sum(
                 x["input_tokens"] or 0 for x in results
             ),

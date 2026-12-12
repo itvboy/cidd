@@ -15,6 +15,7 @@ from cidd.genome.validator import validate_genome
 from cidd.engine.assembly import assemble, AssemblyError
 from cidd.workers.response_schema import WORKER_RESPONSE_SCHEMA
 from cidd.engine.selective import selective_generate
+from cidd.engine.retry_policy import RetryPolicy, AttemptSettings
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -79,6 +80,11 @@ def main() -> None:
         "--structured",
         action="store_true",
         help="Use the structured worker response protocol v0.2",
+    )
+
+    generate_command.add_argument(
+        "--auto-retry", action="store_true",
+        help="Retry rejected contracts once with isolated feedback and reasoning (Ollama structured generation)",
     )
 
     generate_command.add_argument(
@@ -265,6 +271,12 @@ def main() -> None:
                         "when an active snapshot exists"
                     )
 
+            if args.auto_retry:
+                if args.provider != "ollama" or not args.structured:
+                    parser.error("--auto-retry requires Ollama and --structured")
+                if snapshot is not None:
+                    parser.error("--auto-retry does not support snapshots; use --force or --reuse-run")
+
             provider_options = {}
 
             if args.structured:
@@ -275,6 +287,19 @@ def main() -> None:
                 model=args.model,
                 **provider_options,
             )
+
+            retry_options = {}
+            if args.auto_retry:
+                def attempt_provider(settings: AttemptSettings):
+                    return create_provider(
+                        provider=args.provider, model=args.model,
+                        think=settings.think, **provider_options,
+                    )
+
+                retry_options = {
+                    "retry_policy": RetryPolicy(),
+                    "attempt_provider": attempt_provider,
+                }
 
             if args.package_name is not None and snapshot is not None:
                 raise ValueError(
@@ -290,6 +315,7 @@ def main() -> None:
                     structured=args.structured,
                     force_contracts=set(args.regenerate or ()),
                     package_name=args.package_name,
+                    **retry_options,
                 )
 
             elif snapshot is None:
@@ -299,6 +325,7 @@ def main() -> None:
                     provider,
                     structured=args.structured,
                     package_name=args.package_name,
+                    **retry_options,
                 )
             else:
                 from cidd.engine.snapshot_selective import generate_from_snapshot
@@ -339,6 +366,12 @@ def main() -> None:
             raise SystemExit(1) from error
 
         print(f"Tokens: input={report['input_tokens']} output={report['output_tokens']}")
+
+        if args.auto_retry and "attempt_metrics" in manifest:
+            metrics = manifest["attempt_metrics"]
+            print(f"Attempts: {metrics['attempt_count']} | "
+                  f"First-pass successes: {metrics['first_attempt_successes']} | "
+                  f"Recovered: {metrics['recovered_contracts']}/{metrics['retried_contracts']}")
 
         elapsed_seconds = time.perf_counter() - start_time
         print(f"Time elapsed: {elapsed_seconds:.0f} s")

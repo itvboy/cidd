@@ -13,22 +13,33 @@ class OllamaProvider(LLMProvider):
         base_url: str = "http://localhost:11434",
         timeout: float = 180.0,
         response_schema: dict | None = None,
+        *,
+        think: bool = False,
+        temperature: float = 0.0,
+        seed: int = 42,
+        top_k: int = 1,
+        num_ctx: int = 16384,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.response_schema = response_schema
+        self.think = think
+        self.temperature = temperature
+        self.seed = seed
+        self.top_k = top_k
+        self.num_ctx = num_ctx
 
     def generate(self, system_prompt: str, user_prompt: str) -> LLMResponse:
         payload = {
             "model": self.model,
             "stream": False,
-            "think": False,
+            "think": self.think,
             "options": {
-                "temperature": 0.0,
-                "seed": 42,
-                "top_k": 1,
-                "num_ctx": 16384
+                "temperature": self.temperature,
+                "seed": self.seed,
+                "top_k": self.top_k,
+                "num_ctx": self.num_ctx
             },
             "messages": [
                 {"role": "system", "content": system_prompt},

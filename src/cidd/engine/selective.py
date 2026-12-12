@@ -34,7 +34,11 @@ from cidd.engine.sanitizer import (
     sanitize_dart,
     SanitizationError,
 )
-from typing import cast
+from typing import cast, Callable
+from cidd.providers.base import LLMProvider
+from cidd.engine.retry_policy import RetryPolicy, AttemptSettings, FailureKind
+from cidd.engine.attempt_metrics import failure_kind, summarize_attempts
+from cidd.engine.generation_feedback import build_generation_feedback, SourceFormatError
 
 
 EXT = {'dart': '.dart', 'go': '.go', 'python': '.py'}
@@ -129,7 +133,11 @@ def selective_generate(
     structured: bool = False,
     force_contracts: set[str] | None = None,
     package_name: str | None = None,
+    retry_policy: RetryPolicy | None = None,
+    attempt_provider: Callable[[AttemptSettings], LLMProvider] | None = None,
 ) -> dict:
+    if (retry_policy is None) != (attempt_provider is None):
+        raise GenerationError("retry_policy and attempt_provider must be supplied together")
     
     contracts = load_verified_graph(graph_path)
     current = json.loads(graph_path.read_text(encoding='utf-8'))
@@ -263,56 +271,107 @@ def selective_generate(
 
                 item.update(status='REUSED', origin_run=previous_run.name, origin_path=previous_rel.as_posix())
             else:
-                recording_provider.response_path = (
-                    run_dir
-                    / "responses"
-                    / f"{cid}.raw.txt"
-                )
-
-                result = worker.generate(contract)
-                response = result.response
-
-                item['input_tokens'] = response.input_tokens
-                item['output_tokens'] = response.output_tokens
-
-                worker_source = extract_worker_source(
-                    result,
-                    contract,
-                    require_structured=structured,
-                )
-
-
-                if contract.language.lower() == "dart":
-
-                    if package_name is None:
-                        raise GenerationError(
-                            "Dart selective generation requires "
-                            "--package-name or a valid pubspec.yaml"
+                settings = retry_policy.first_attempt() if retry_policy else None
+                feedback = None
+                history = []
+                while True:
+                    attempt_start = time.perf_counter()
+                    failure = None
+                    if settings is not None:
+                        recording_provider = PromptRecordingProvider(attempt_provider(settings))
+                        recording_provider.feedback = feedback
+                        worker = IsolatedWorker(recording_provider, structured=structured, package_name=package_name)
+                    try:
+                        recording_provider.response_path = (
+                            run_dir
+                            / "responses"
+                            / f"{cid}.raw.txt"
                         )
 
-                    source = sanitize_dart(
-                        worker_source,
-                        contract_id=cid,
-                        dependencies=tuple(
-                            d.contract_id
-                            for d in contract.dependencies
-                        ),
-                        all_contract_ids=tuple(
-                            c.contract_id for c in contracts
-                        ),
-                        package_name=package_name,
-                        allowed_external=allowed_external_imports({
-                            "id": contract.contract_id,
-                            "specification": contract.specification,
-                        }),
-                    ).source.strip()
+                        result = worker.generate(contract)
+                        response = result.response
 
-                else:
-                    source = worker_source.strip()
+                        item['input_tokens'] = response.input_tokens
+                        item['output_tokens'] = response.output_tokens
+
+                        worker_source = extract_worker_source(
+                            result,
+                            contract,
+                            require_structured=structured,
+                        )
 
 
-                if not source or '```' in source:
-                    raise GenerationError('Invalid source output')
+                        if contract.language.lower() == "dart":
+
+                            if package_name is None:
+                                raise GenerationError(
+                                    "Dart selective generation requires "
+                                    "--package-name or a valid pubspec.yaml"
+                                )
+
+                            source = sanitize_dart(
+                                worker_source,
+                                contract_id=cid,
+                                dependencies=tuple(
+                                    d.contract_id
+                                    for d in contract.dependencies
+                                ),
+                                all_contract_ids=tuple(
+                                    c.contract_id for c in contracts
+                                ),
+                                package_name=package_name,
+                                allowed_external=allowed_external_imports({
+                                    "id": contract.contract_id,
+                                    "specification": contract.specification,
+                                }),
+                            ).source.strip()
+
+                        else:
+                            source = worker_source.strip()
+
+
+                        if not source or '```' in source:
+                            raise GenerationError('Invalid source output') from SourceFormatError()
+
+                    except Exception as exc:
+                        failure = exc
+                    if settings is None:
+                        if failure is not None:
+                            raise failure
+                        break
+                    diagnostic = build_generation_feedback(failure) if failure is not None else None
+                    if isinstance(failure, GenerationError) and failure.__cause__ is not None:
+                        diagnostic = build_generation_feedback(failure.__cause__)
+                    response = recording_provider.response
+                    attempt = {
+                        "number": settings.number, "think": settings.think,
+                        "status": "FAILED" if failure is not None else "GENERATED",
+                        "input_tokens": response.input_tokens if response is not None else None,
+                        "output_tokens": response.output_tokens if response is not None else None,
+                        "elapsed_seconds": round(time.perf_counter() - attempt_start, 4),
+                    }
+                    attempt["failure_kind"] = failure_kind(failure, diagnostic)
+                    if diagnostic is not None:
+                        attempt["feedback_code"] = diagnostic.code.value
+                    raw = recording_provider.response_path
+                    if raw is not None and raw.is_file():
+                        archive = run_dir / "attempts" / cid / f"{settings.number}.raw.txt"
+                        archive.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(raw, archive)
+                        attempt["raw_response_path"] = archive.relative_to(run_dir).as_posix()
+                    history.append(attempt)
+                    item["attempts"] = history
+                    for key in ("input_tokens", "output_tokens"):
+                        item[key] = sum(a[key] for a in history) if all(a[key] is not None for a in history) else None
+                    next_settings = retry_policy.after_failure(settings.number, FailureKind.VALIDATION) if diagnostic is not None else None
+                    if next_settings is None:
+                        if failure is not None:
+                            raise failure
+                        break
+                    if raw is not None:
+                        raw.unlink(missing_ok=True)
+                    feedback = diagnostic.message
+                    settings = next_settings
 
                 target.write_text(source + '\n', encoding='utf-8')
 
@@ -352,7 +411,7 @@ def selective_generate(
             item["error"] = f"{type(exc).__name__}: {exc}"
 
         finally:
-            if recording_provider.response is not None:
+            if recording_provider.response is not None and "attempts" not in item:
                 item["input_tokens"] = (
                     recording_provider.response.input_tokens
                 )
@@ -381,6 +440,7 @@ def selective_generate(
                 "graph_fingerprint": current["fingerprint"],
                 "package_name": package_name,
                 "results": results,
+                "attempt_metrics": summarize_attempts(results),
                 "input_tokens": sum(
                     x.get("input_tokens") or 0 for x in results
                 ),
@@ -388,7 +448,9 @@ def selective_generate(
                     x.get("output_tokens") or 0 for x in results
                 ),
                 "token_counts_complete": all(
-                    x.get("status") != "FAILED" for x in results
+                    x.get("status") != "FAILED"
+                    and x.get("input_tokens") is not None
+                    and x.get("output_tokens") is not None for x in results
                 ),
             }
 
