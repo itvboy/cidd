@@ -4,6 +4,10 @@ import json
 import math
 from pathlib import Path
 import time
+import sys
+import subprocess
+import yaml
+from cidd.engine import project as project_manager
 
 from cidd.engine.templates import create_project
 from cidd.contracts.materializer import build_graph, write_graph
@@ -41,6 +45,14 @@ def main() -> None:
     )
 
     commands = parser.add_subparsers(dest="command")
+
+    init = commands.add_parser("init", help="Initialize an empty project directory")
+    init.add_argument("framework", choices=["flutter"])
+    init.add_argument("--model", default=project_manager.DEFAULTS["model"])
+    config = commands.add_parser("config", help="Show or change project settings")
+    config.add_argument("--set", nargs=2, action="append", metavar=("KEY", "VALUE"))
+    reset = commands.add_parser("reset", help="Remove managed artifacts only")
+    reset.add_argument("--yes", action="store_true", help="Confirm removal")
 
     new_project = commands.add_parser(
         "new-project",
@@ -89,19 +101,19 @@ def main() -> None:
     generate_command.add_argument("--model", default=None)
     generate_command.add_argument("--timeout", type=positive_seconds, default=None,
                                   help="Provider socket timeout in seconds (Ollama default: 900)")
-    generate_command.add_argument("--warmup", action="store_true",
+    generate_command.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=False,
                                   help="Preload the Ollama model before generation")
     generate_command.add_argument("--warmup-timeout", type=positive_seconds, default=None,
                                   help="Ollama preload socket timeout (default: 900 seconds)")
 
     generate_command.add_argument(
         "--structured",
-        action="store_true",
+        action=argparse.BooleanOptionalAction, default=False,
         help="Use the structured worker response protocol v0.2",
     )
 
     generate_command.add_argument(
-        "--auto-retry", action="store_true",
+        "--auto-retry", action=argparse.BooleanOptionalAction, default=False,
         help="Retry rejected contracts once with isolated feedback and reasoning (Ollama structured generation)",
     )
 
@@ -155,7 +167,7 @@ def main() -> None:
     assemble_command.add_argument(
         "--run",
         type=Path,
-        required=True,
+        default=None,
         help="Generation run directory",
     )
 
@@ -179,6 +191,82 @@ def main() -> None:
 
 
     args = parser.parse_args()
+    try:
+        root = project_manager.discover(Path.cwd()) if args.command != "init" else None
+        if args.command == "init":
+            project_manager.init_flutter(Path.cwd(), {**project_manager.DEFAULTS, "model": args.model})
+            print("[OK] Project initialized. Edit genome/genome.yaml before building the graph.")
+            return
+        if args.command in ("config", "reset"):
+            if root is None:
+                raise ValueError("No initialized CIDD project found")
+            if args.command == "config":
+                settings = project_manager.read_config(root)
+                for key, value in args.set or []:
+                    if key not in settings:
+                        raise ValueError(f"Unknown setting: {key}")
+                    settings[key] = value if key in ("provider", "model") else yaml.safe_load(value)
+                if args.set:
+                    project_manager.write_config(root, settings)
+                print(yaml.safe_dump(settings, sort_keys=False), end="")
+            else:
+                for path in project_manager.reset(root, args.yes):
+                    print(f"{'Removed if present' if args.yes else 'Would remove'}: {path}")
+                if not args.yes:
+                    print("Use cidd reset --yes to confirm.")
+            return
+        if root is not None and args.command in ("validate", "build-graph", "generate", "assemble"):
+            settings = project_manager.read_config(root)
+            explicit = {arg.split('=', 1)[0] for arg in sys.argv[1:] if arg.startswith('--')}
+            if args.command in ("build-graph", "generate"):
+                for key in ("provider", "model"):
+                    if '--' + key not in explicit:
+                        setattr(args, key, settings[key])
+            if args.command == "build-graph":
+                if '--genome' not in explicit:
+                    args.genome = root / 'genome/genome.yaml'
+                if '--output' not in explicit:
+                    args.output = root / '.cidd/contract-graph.json'
+            if args.command == "generate":
+                for key in ('timeout', 'warmup', 'warmup_timeout', 'structured', 'auto_retry'):
+                    flag = '--' + key.replace('_', '-')
+                    if flag not in explicit and '--no-' + flag[2:] not in explicit:
+                        setattr(args, key, settings[key])
+                if not args.warmup and '--warmup-timeout' not in explicit:
+                    args.warmup_timeout = None
+                if '--graph' not in explicit:
+                    args.graph = root / '.cidd/contract-graph.json'
+                if '--output' not in explicit:
+                    args.output = root / '.cidd/generated-runs'
+                if '--package-name' not in explicit and '--graph' not in explicit and args.snapshot is None:
+                    from cidd.engine.dart_package import resolve_package_name
+                    args.package_name = resolve_package_name(args.graph)
+                    if args.package_name is None:
+                        raise ValueError("Missing project pubspec.yaml")
+                # Only implicitly reuse managed runs for the default graph/output.
+                if not (args.force or args.snapshot or args.reuse_run or {'--graph', '--output', '--provider', '--model', '--package-name'} & explicit):
+                    previous = project_manager.latest_run(root)
+                    if previous is not None:
+                        old = json.loads((previous / 'manifest.json').read_text(encoding='utf-8'))
+                        if (old.get('model') == args.model and old.get('provider') == args.provider
+                                and old.get('package_name') == args.package_name
+                                and old.get('generation_configuration', {}).get('structured') == args.structured
+                                and old.get('generation_configuration', {}).get('auto_retry') == args.auto_retry):
+                            args.reuse_run = previous
+            if args.command == "assemble":
+                if '--graph' not in explicit:
+                    args.graph = root / '.cidd/contract-graph.json'
+                if '--project' not in explicit:
+                    args.project = root
+                if args.run is None:
+                    args.run = project_manager.latest_run(root)
+                if args.run is not None and args.output is None and '--project' not in explicit:
+                    from datetime import datetime
+                    args.output = root / ".cidd/assembled" / (args.run.name + "_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        if args.command == "assemble" and args.run is None:
+            parser.error("--run is required when no managed generation run exists")
+    except (OSError, ValueError, yaml.YAMLError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
 
     if args.command == "new-project":
         package_root = Path(__file__).resolve().parent
@@ -205,7 +293,7 @@ def main() -> None:
     elif args.command == "validate":
         try:
             genome_path = (
-                Path.cwd() / "genome" / "genome.yaml"
+                (root or Path.cwd()) / "genome" / "genome.yaml"
             )
 
             genome = load_genome(genome_path)
