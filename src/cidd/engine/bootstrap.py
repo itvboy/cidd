@@ -467,6 +467,104 @@ def _bootstrap_flutter_multiscreen(
     }
 
 
+
+def _validate_http_main(output: Path) -> None:
+    """Reject unsupported existing Flutter entrypoints."""
+
+    main = output / "lib" / "main.dart"
+
+    if not main.exists():
+        return
+
+    if not main.is_file() or main.is_symlink():
+        raise BootstrapError("Invalid Flutter main.dart")
+
+    original = main.read_text(encoding="utf-8")
+
+    is_flutter_template = (
+        "class MyApp" in original
+        and "class MyHomePage" in original
+    )
+
+    if not is_flutter_template:
+        raise BootstrapError(
+            "Unsupported main.dart: expected Flutter template"
+        )
+
+
+def _is_default_counter_test(content: str, package: str) -> bool:
+    """Recognize the supported Flutter counter smoke test."""
+
+    # Ignore ordinary template line comments and whitespace.
+    lines = [
+        line.strip()
+        for line in content.splitlines()
+        if line.strip() and not line.lstrip().startswith("//")
+    ]
+
+    normalized = " ".join(" ".join(lines).split())
+
+    expected = (
+        "import 'package:flutter/material.dart'; "
+        "import 'package:flutter_test/flutter_test.dart'; "
+        f"import 'package:{package}/main.dart'; "
+        "void main() { "
+        "testWidgets('Counter increments smoke test', "
+        "(WidgetTester tester) async { "
+        "await tester.pumpWidget(const MyApp()); "
+        "expect(find.text('0'), findsOneWidget); "
+        "expect(find.text('1'), findsNothing); "
+        "await tester.tap(find.byIcon(Icons.add)); "
+        "await tester.pump(); "
+        "expect(find.text('0'), findsNothing); "
+        "expect(find.text('1'), findsOneWidget); "
+        "}); }"
+    )
+
+    return normalized == expected
+
+
+def _remove_default_widget_tests(
+    output: Path,
+    package: str,
+) -> list[str]:
+    """Remove recognized template tests after preflight."""
+
+    candidates = []
+
+    for relative in (
+        "test/widget_test.dart",
+        "flutter/test/widget_test.dart",
+    ):
+        test_file = output / relative
+
+        if not test_file.exists():
+            continue
+
+        if not test_file.is_file() or test_file.is_symlink():
+            raise BootstrapError(
+                f"Invalid widget test path: {relative}"
+            )
+
+        content = test_file.read_text(encoding="utf-8")
+
+        if _is_default_counter_test(content, package):
+            candidates.append((relative, test_file))
+
+        elif "MyApp(" in content:
+            raise BootstrapError(
+                f"Unsupported custom widget test: {relative}"
+            )
+
+    removed = []
+
+    for relative, test_file in candidates:
+        test_file.unlink()
+        removed.append(relative)
+
+    return removed
+
+
 def _bootstrap_flutter_http(
     graph: dict,
     output: Path,
@@ -596,6 +694,9 @@ def _bootstrap_flutter_http(
         "}",
     ])
 
+    _validate_http_main(output)
+    removed = _remove_default_widget_tests(output, package)
+
     main_file = output / "lib" / "main.dart"
     main_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -609,6 +710,8 @@ def _bootstrap_flutter_http(
         "entrypoint": screen["id"],
         "repository_adapter": adapter["id"],
         "mode": "flutter-http-single-screen",
+        "main": "lib/main.dart",
+        "template_tests_removed": removed,
     }
 
 

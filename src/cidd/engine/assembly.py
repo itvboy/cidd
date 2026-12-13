@@ -276,19 +276,9 @@ def assemble(graph_path: Path, run_dir: Path, project: Path, output: Path, *, an
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(project, output, ignore=shutil.ignore_patterns('.cidd', '.dart_tool', 'build', '.git', '.idea'))
 
-    # CIDD owns these generated implementation directories.
-    # Remove stale Dart sources only from the assembly output.
-    # The original Flutter project is never modified.
-    for layer in (
-        "domain",
-        "application",
-        "infrastructure",
-        "presentation",
-    ):
-        generated_layer_dir = output / "lib" / layer
-
-        if generated_layer_dir.is_dir():
-            shutil.rmtree(generated_layer_dir)
+    # Preserve developer-owned sources in every layer.
+    # Generated contracts replace individual files in staging.
+    # Deployment ownership checks protect the source project.
 
     items = []
     for contract in graph['contracts']:
