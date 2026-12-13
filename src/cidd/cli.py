@@ -11,7 +11,7 @@ from cidd.engine import project as project_manager
 
 from cidd.engine.templates import create_project
 from cidd.contracts.materializer import build_graph, write_graph
-from cidd.contracts.expander import expand_repository_contracts
+from cidd.contracts.expander import expand_repository_contracts, REPOSITORY_RESPONSE_SCHEMA
 from cidd.providers.factory import create_provider
 from cidd.providers.base import LLMProviderError
 from cidd.engine.generation import generate_graph, GenerationError, load_verified_graph
@@ -313,9 +313,12 @@ def main() -> None:
             validate_genome(genome)
 
 
+            # Repository expansion has a different response protocol from workers.
+            options = {"response_schema": REPOSITORY_RESPONSE_SCHEMA} if args.provider == "ollama" else {}
             provider = create_provider(
                 provider=args.provider,
                 model=args.model,
+                **options,
             )
 
             expanded, usage = expand_repository_contracts(

@@ -14,6 +14,7 @@ from cidd.workers.isolated import IsolatedWorker
 from cidd.providers.base import LLMProvider
 from cidd.engine.retry_policy import RetryPolicy, FailureKind
 from cidd.engine.attempt_metrics import failure_kind, summarize_attempts
+from cidd.engine.fidelity import validate_fidelity
 from cidd.engine.generation_feedback import build_generation_feedback, SourceFormatError
 from typing import Callable
 from cidd.engine.retry_policy import AttemptSettings
@@ -309,6 +310,7 @@ def generate_graph(
                         entry["prompt_path"] = prompt_path.relative_to(run_dir).as_posix()
                     raise GenerationError(f"Model returned empty or fenced output for {contract.contract_id}") from SourceFormatError()
                 layer, name = contract.contract_id.split(".", 1)
+                validate_fidelity(contract, source)
                 destination = run_dir / layer / (name + _EXT[contract.language.lower()])
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_text(source + "\n", encoding="utf-8")

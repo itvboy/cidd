@@ -12,6 +12,14 @@ from cidd.genome.parser import GenomeError
 from cidd.providers.base import LLMProvider, LLMResponse
 
 
+REPOSITORY_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {"interface": {"type": "string"}},
+    "required": ["interface"],
+    "additionalProperties": False,
+}
+
+
 DART_REPOSITORY_RULES = """Derive a Dart repository interface from the entity and use cases.
 Only include operations required by those use cases.
 Do not copy use-case names into repository methods.
@@ -122,9 +130,9 @@ def expand_repository_contracts(genome: dict, provider: LLMProvider) -> tuple[di
     if not providers:
         providers = {'sqlite3'}
 
-    if len(providers) != 1 or not providers.issubset({'sqlite3', 'http'}):
+    if len(providers) != 1 or not providers.issubset({'sqlite3', 'http', 'memory'}):
         raise GenomeError(
-            'Repository expansion supports one provider: sqlite3 or http'
+            'Repository expansion supports one provider: sqlite3, http or memory'
         )
 
     asynchronous = providers == {'http'}
@@ -132,7 +140,8 @@ def expand_repository_contracts(genome: dict, provider: LLMProvider) -> tuple[di
     execution_rules = (
         ASYNC_REPOSITORY_RULES
         if asynchronous
-        else SYNC_REPOSITORY_RULES
+        else (SYNC_REPOSITORY_RULES.replace("synchronous native SQLite operations", "synchronous in-memory operations")
+              if providers == {"memory"} else SYNC_REPOSITORY_RULES)
     )
 
     if any(_contract_name(item) == repo_name for item in entities):

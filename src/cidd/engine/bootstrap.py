@@ -171,6 +171,9 @@ def _bootstrap_flutter_multiscreen(
     presentation = graph.get("presentation") or {}
     entry_name = presentation.get("entry_screen")
 
+    if len(screens) == 1 and entry_name is None:
+        entry_name = _class_name(screens[0]["id"], "presentation")
+
     if not isinstance(entry_name, str) or not entry_name:
         raise BootstrapError(
             "Multi-screen graph requires entry_screen"
@@ -196,7 +199,7 @@ def _bootstrap_flutter_multiscreen(
 
     provider = adapter_spec.get("provider")
 
-    if provider not in ("sqlite3", "http"):
+    if provider not in ("sqlite3", "http", "memory"):
         raise BootstrapError(
             f"Unsupported multi-screen provider: {provider}"
         )
@@ -337,13 +340,16 @@ def _bootstrap_flutter_multiscreen(
                 "  MapboxOptions.setAccessToken(mapboxToken);",
             ])
 
-        lines.extend([
-            "  const baseUrl = String.fromEnvironment('TAXICAT_API_URL');",
-            "  if (baseUrl.isEmpty) {",
-            "    throw StateError('TAXICAT_API_URL is required');",
-            "  }",
-            f"  final repository = {adapter_name}(baseUrl);",
-        ])
+        if provider == "memory":
+            lines.append(f"  final repository = {adapter_name}();")
+        else:
+            lines.extend([
+                "  const baseUrl = String.fromEnvironment('TAXICAT_API_URL');",
+                "  if (baseUrl.isEmpty) {",
+                "    throw StateError('TAXICAT_API_URL is required');",
+                "  }",
+                f"  final repository = {adapter_name}(baseUrl);",
+            ])
 
     lines.extend([
         "",
@@ -457,7 +463,7 @@ def _bootstrap_flutter_multiscreen(
         "repository_adapter": adapter["id"],
         "use_cases": sorted(all_usecases),
         "template_tests_removed": removed,
-        "mode": "windows-native-sqlite3-multiscreen",
+        "mode": ("flutter-memory" if provider == "memory" else "windows-native-sqlite3-multiscreen"),
     }
 
 
@@ -703,6 +709,9 @@ def bootstrap_flutter(
             raise BootstrapError(
                 "Invalid infrastructure specification"
             ) from exc
+
+        if adapter_spec.get("provider") == "memory":
+            return _bootstrap_flutter_multiscreen(graph, output, package)
 
         if adapter_spec.get("provider") == "http":
             return _bootstrap_flutter_http(

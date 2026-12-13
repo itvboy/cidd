@@ -39,6 +39,7 @@ from typing import cast, Callable
 from cidd.providers.base import LLMProvider
 from cidd.engine.retry_policy import RetryPolicy, AttemptSettings, FailureKind
 from cidd.engine.attempt_metrics import failure_kind, summarize_attempts
+from cidd.engine.fidelity import validate_fidelity, ContractFidelityError
 from cidd.engine.generation_feedback import build_generation_feedback, SourceFormatError
 
 
@@ -204,6 +205,8 @@ def selective_generate(
         recording_provider.messages = None
         recording_provider.response = None
         recording_provider.response_path = None
+        recording_provider.feedback = None
+        reuse_feedback = None
 
         try:
             if decisions[cid] == 'UNCHANGED':
@@ -268,12 +271,18 @@ def selective_generate(
 
 
 
-                target.write_bytes(content)
-
-                item.update(status='REUSED', origin_run=previous_run.name, origin_path=previous_rel.as_posix())
-            else:
+                try:
+                    validate_fidelity(contract, content.decode('utf-8'))
+                except ContractFidelityError as exc:
+                    item['decision'] = 'FIDELITY_INVALID'
+                    reuse_feedback = build_generation_feedback(exc).message
+                else:
+                    target.write_bytes(content)
+                    item.update(status='REUSED', origin_run=previous_run.name, origin_path=previous_rel.as_posix())
+            if item['status'] != 'REUSED':
                 settings = retry_policy.first_attempt() if retry_policy else None
-                feedback = None
+                feedback = reuse_feedback
+                recording_provider.feedback = feedback
                 history = []
                 while True:
                     attempt_start = time.perf_counter()
@@ -335,6 +344,7 @@ def selective_generate(
 
                         if not source or '```' in source:
                             raise GenerationError('Invalid source output') from SourceFormatError()
+                        validate_fidelity(contract, source)
 
                     except Exception as exc:
                         failure = exc

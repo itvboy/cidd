@@ -1,5 +1,7 @@
 """Controlled feedback for rejected generation attempts; no model text is reused."""
 from dataclasses import dataclass
+import json
+from cidd.engine.fidelity import ContractFidelityError
 from enum import Enum
 
 from cidd.engine.sanitizer import SanitizationError
@@ -8,6 +10,7 @@ from cidd.workers.worker_response import WorkerResponseError
 
 
 class FeedbackCode(str, Enum):
+    CONTRACT_FIDELITY = "contract_fidelity"
     RESPONSE_PROTOCOL = "response_protocol"
     CONTRACT_OUTPUT = "contract_output"
     SOURCE_FORMAT = "source_format"
@@ -31,9 +34,14 @@ class SourceFormatError(ValueError):
 @dataclass(frozen=True)
 class GenerationFeedback:
     code: FeedbackCode
+    expected_title: str | None = None
 
     @property
     def message(self) -> str:
+        if self.code == FeedbackCode.CONTRACT_FIDELITY:
+            return ("Regenerate the complete contract implementation. Render the exact sealed screen.title "
+                    "as a literal Text widget in AppBar(title: ...). Required title: "
+                    + json.dumps(self.expected_title, ensure_ascii=False))
         return _MESSAGES[self.code]
 
 
@@ -42,6 +50,8 @@ def build_generation_feedback(error: Exception) -> GenerationFeedback | None:
 
     Unknown errors and invalid engine configuration are not retryable here.
     """
+    if isinstance(error, ContractFidelityError):
+        return GenerationFeedback(FeedbackCode.CONTRACT_FIDELITY, error.expected)
     if isinstance(error, WorkerResponseError):
         return GenerationFeedback(FeedbackCode.RESPONSE_PROTOCOL)
     if isinstance(error, WorkerOutputError):

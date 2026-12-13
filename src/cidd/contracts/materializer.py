@@ -445,7 +445,7 @@ def build_graph(genome: dict) -> ContractGraph:
     if not providers:
         providers = {"sqlite3"}
 
-    if len(providers) != 1 or not providers.issubset({"sqlite3", "http"}):
+    if len(providers) != 1 or not providers.issubset({"sqlite3", "http", "memory"}):
         raise GenomeError("Unsupported or ambiguous infrastructure provider")
 
     asynchronous = providers == {"http"}
@@ -596,6 +596,22 @@ def build_graph(genome: dict) -> ContractGraph:
             api_skill = api_skill_path.read_text(encoding="utf-8")
 
             skill += "\n\n" + api_skill
+
+        if (
+            layer == "infrastructure"
+            and language.lower() == "dart"
+            and entry.get("provider") == "memory"
+        ):
+            class_name = identifier.split(".", 1)[1]
+            skill += (
+                "\n\nSEALED MEMORY CONSTRUCTION API:\n"
+                f"- Required public constructor: {class_name}()\n"
+                "- Keep state in instance fields using Dart core types.\n"
+                "- Initialize state from the contract specification.\n"
+                "- Implement the supplied repository interface exactly and synchronously.\n"
+                "- Do not use SQLite, HTTP, files, external packages or static shared state.\n"
+                "- State lasts only for the lifetime of the repository instance.\n"
+            )
 
         if (
             layer == "infrastructure"
