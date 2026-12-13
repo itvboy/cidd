@@ -90,11 +90,11 @@ def test_assemble_resolves_latest(root, monkeypatch):
     (run / 'manifest.json').write_text(json.dumps({'results':[{'status':'GENERATED'}]}))
     (run / 'sealed-graph.json').write_text('{}')
     result = {'contracts':[], 'bootstrap':{'status':'PASS'},'pub_get':{'status':'PASS'},'analyzer':{'status':'PASS'}}
-    with patch('cidd.cli.assemble', return_value=result) as asm:
+    with patch('cidd.cli.managed_assemble', return_value=(root / '.cidd/staging/mock', result, None)) as asm:
         cli(monkeypatch, 'assemble')
     assert asm.call_args.kwargs['run_dir'] == run
     assert asm.call_args.kwargs['project'] == root
-    assert asm.call_args.kwargs['output'].parent == root / '.cidd/assembled'
+    assert asm.call_args.kwargs['staging_only'] is False
 
 
 def test_automatic_reuse(root, monkeypatch):

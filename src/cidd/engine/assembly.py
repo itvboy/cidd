@@ -15,6 +15,7 @@ from cidd.engine.sanitizer import sanitize_dart, SanitizationError, _path
 from cidd.engine.bootstrap import bootstrap_flutter, BootstrapError
 from cidd.engine.integrations import required_packages
 from cidd.engine.integrations import allowed_external_imports
+from cidd.engine.deployment import _sha256, _safe_path, artifact_hashes
 
 _IDENT = re.compile(r'\b[A-Za-z_][A-Za-z_0-9]*\b')
 _IMPORT = re.compile(r"(?m)^\s*import\s+['\"]([^'\"]+)['\"]\s*;[^\n]*\n?")
@@ -268,13 +269,18 @@ def _run_command(command: list[str], cwd: Path, timeout: int = 180) -> dict:
         return {'status': 'FAIL', 'command': command, 'diagnostic': str(exc)}
 
 
-def assemble(graph_path: Path, run_dir: Path, project: Path, output: Path, *, analyze: bool=True) -> dict:
+def assemble(graph_path: Path, run_dir: Path, project: Path, output: Path, *, analyze: bool=True, managed_main_hash: str | None = None) -> dict:
     graph = _read_graph(graph_path)
     package = _package(project)
     if output.exists():
         raise AssemblyError(f'Output already exists: {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(project, output, ignore=shutil.ignore_patterns('.cidd', '.dart_tool', 'build', '.git', '.idea'))
+
+    if managed_main_hash is not None:
+        copied = _safe_path(output, 'lib/main.dart')
+        if not copied.is_file() or _sha256(copied.read_bytes()) != managed_main_hash:
+            raise AssemblyError('Bootstrap changed before assembly')
 
     # Preserve developer-owned sources in every layer.
     # Generated contracts replace individual files in staging.
@@ -306,7 +312,10 @@ def assemble(graph_path: Path, run_dir: Path, project: Path, output: Path, *, an
               'bootstrap':{'status':'NOT_RUN'}, 'pub_get':{'status':'NOT_RUN'}, 'analyzer':{'status':'NOT_RUN'}}
     if all(i['status']=='ASSEMBLED' for i in items):
         try:
-            report['bootstrap'] = bootstrap_flutter(graph, output, package)
+            if managed_main_hash is None:
+                report['bootstrap'] = bootstrap_flutter(graph, output, package)
+            else:
+                report['bootstrap'] = bootstrap_flutter(graph, output, package, managed=True)
         except BootstrapError as exc:
             report['bootstrap'] = {'status': 'FAIL', 'diagnostic': str(exc)}
     if analyze and report['bootstrap']['status']=='PASS':
@@ -321,10 +330,14 @@ def assemble(graph_path: Path, run_dir: Path, project: Path, output: Path, *, an
             if flutter:
                 report['pub_get'] = _run_command([flutter, 'pub', 'get'], output)
                 if report['pub_get']['status'] == 'PASS':
-                    report['analyzer'] = _run_command([flutter, 'analyze', '--no-pub', '--no-fatal-infos', '--no-fatal-warnings'], output)
+                    if managed_main_hash is not None:
+                        report['validated_artifacts'] = artifact_hashes(output, report)
+                        report['analyzer'] = _run_command([flutter, 'analyze', '--no-pub'], output)
+                    else:
+                        report['analyzer'] = _run_command([flutter, 'analyze', '--no-pub', '--no-fatal-infos', '--no-fatal-warnings'], output)
                 else:
                     report['analyzer']={'status':'BLOCKED','diagnostic':'flutter pub get failed'}
-            elif dart:
+            elif dart and managed_main_hash is None:
                 report['pub_get'] = _run_command([dart, 'pub', 'get'], output)
                 if report['pub_get']['status'] == 'PASS':
                     report['analyzer'] = _run_command([dart, 'analyze'], output)

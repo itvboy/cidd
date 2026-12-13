@@ -79,9 +79,14 @@ def init_flutter(root, settings):
         (stage / 'genome/genome.yaml').write_text(yaml.safe_dump(genome, sort_keys=False), encoding='utf-8')
         (stage / 'specs').mkdir()
         write_config(stage, settings)
+        from cidd.engine.deployment import _sha256
+        main = stage / 'lib/main.dart'
+        if main.is_file():
+            (stage / '.cidd/template-main.sha256').write_text(
+                _sha256(main.read_bytes()) + '\n', encoding='ascii')
         # Ignore generated artifacts, not project configuration.
         with (stage / '.gitignore').open('a', encoding='utf-8') as f:
-            f.write('\n/.cidd/contract-graph.json\n/.cidd/generated-runs/\n/.cidd/assembled/\n')
+            f.write('\n/.cidd/contract-graph.json\n/.cidd/generated-runs/\n/.cidd/assembled/\n/.cidd/staging/\n/.cidd/rollback/\n/.cidd/deployment.lock\n')
         for child in stage.iterdir():
             if (root / child.name).exists():
                 raise ValueError('Target changed during initialization')
@@ -103,7 +108,9 @@ def latest_run(root):
 
 def reset(root, confirmed=False):
     folder = root / '.cidd'
-    targets = [folder / name for name in ('contract-graph.json', 'generated-runs', 'assembled')]
+    if (folder / 'deployment.lock').exists():
+        raise ValueError('Deployment lock exists; inspect before reset')
+    targets = [folder / name for name in ('contract-graph.json', 'generated-runs', 'assembled', 'staging')]
     if folder.is_symlink() or any(p.is_symlink() or (hasattr(p, 'is_junction') and p.is_junction()) for p in [folder, *targets]):
         raise ValueError('Refusing to reset linked artifact paths')
     if confirmed:

@@ -1,4 +1,3 @@
-
 import argparse
 import json
 import math
@@ -18,6 +17,7 @@ from cidd.engine.generation import generate_graph, GenerationError, load_verifie
 from cidd.genome.parser import GenomeError, load_genome
 from cidd.genome.validator import validate_genome
 from cidd.engine.assembly import assemble, AssemblyError
+from cidd.engine.managed import managed_assemble
 from cidd.workers.response_schema import WORKER_RESPONSE_SCHEMA
 from cidd.engine.selective import selective_generate, verified_snapshot, plan
 from cidd.engine.retry_policy import RetryPolicy, AttemptSettings
@@ -190,7 +190,10 @@ def main() -> None:
     )
 
 
+    assemble_command.add_argument("--staging-only", action="store_true")
+    assemble_command.add_argument("--adopt-main-sha256", default=None)
     args = parser.parse_args()
+    managed_mode = False
     try:
         root = project_manager.discover(Path.cwd()) if args.command != "init" else None
         if args.command == "init":
@@ -260,9 +263,7 @@ def main() -> None:
                     args.project = root
                 if args.run is None:
                     args.run = project_manager.latest_run(root)
-                if args.run is not None and args.output is None and '--project' not in explicit:
-                    from datetime import datetime
-                    args.output = root / ".cidd/assembled" / (args.run.name + "_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+                managed_mode = args.output is None and '--project' not in explicit
         if args.command == "assemble" and args.run is None:
             parser.error("--run is required when no managed generation run exists")
     except (OSError, ValueError, yaml.YAMLError, subprocess.CalledProcessError) as error:
@@ -545,13 +546,21 @@ def main() -> None:
         )
 
         try:
-            report = assemble(
-                graph_path=args.graph,
-                run_dir=args.run,
-                project=args.project,
-                output=output,
-                analyze=not args.no_analyze,
-            )
+            if managed_mode:
+                output, report, publication = managed_assemble(
+                    graph_path=args.graph, run_dir=args.run, project=args.project,
+                    adopt_main_sha256=args.adopt_main_sha256,
+                    staging_only=args.staging_only, analyze=not args.no_analyze,
+                )
+                if publication is not None:
+                    print(f"Deployment: {publication['files_deployed']} files published")
+            else:
+                if args.adopt_main_sha256 is not None:
+                    raise ValueError("--adopt-main-sha256 requires managed assembly")
+                report = assemble(
+                    graph_path=args.graph, run_dir=args.run, project=args.project,
+                    output=output, analyze=not args.no_analyze,
+                )
         except (AssemblyError, OSError, ValueError) as error:
             print(f"[FAIL] Assembly: {error}")
             raise SystemExit(1) from error

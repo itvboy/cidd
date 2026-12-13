@@ -35,7 +35,7 @@ def _screen_route(screen_name: str) -> str:
     except ValueError as exc:
         raise BootstrapError(str(exc)) from exc
 
-def _bootstrap_flutter_legacy(graph: dict, output: Path, package: str) -> dict:
+def _bootstrap_flutter_legacy(graph: dict, output: Path, package: str, *, managed: bool = False) -> dict:
     """Create Flutter main.dart from a sealed graph; no model calls, no code inspection.
 
     MVP conventions (validated, not guessed): one presentation screen, one sqlite3
@@ -129,22 +129,25 @@ def _bootstrap_flutter_legacy(graph: dict, output: Path, package: str) -> dict:
 
     lines += ['    ),', '  ));', '}', '']
     main = output / 'lib' / 'main.dart'
-    if not main.is_file():
-        raise BootstrapError('Missing Flutter template lib/main.dart')
-    original = main.read_text(encoding='utf-8')
-    if 'class MyApp' not in original or 'class MyHomePage' not in original:
-        raise BootstrapError('Template main.dart is not the supported default Flutter counter template')
-    # Never silently delete arbitrary project tests.
-    removed = []
-    for rel in ('test/widget_test.dart', 'flutter/test/widget_test.dart'):
-        test_file = output / rel
-        if test_file.is_file():
-            content = test_file.read_text(encoding='utf-8')
-            if 'MyApp(' in content and 'package:flutter_test/flutter_test.dart' in content:
-                test_file.unlink()
-                removed.append(rel)
-            elif 'MyApp(' in content:
-                raise BootstrapError(f'Unsupported template test referring to MyApp: {rel}')
+    if managed:
+        removed = _remove_default_widget_tests(output, package)
+    else:
+        if not main.is_file():
+            raise BootstrapError('Missing Flutter template lib/main.dart')
+        original = main.read_text(encoding='utf-8')
+        if 'class MyApp' not in original or 'class MyHomePage' not in original:
+            raise BootstrapError('Template main.dart is not the supported default Flutter counter template')
+        # Never silently delete arbitrary project tests.
+        removed = []
+        for rel in ('test/widget_test.dart', 'flutter/test/widget_test.dart'):
+            test_file = output / rel
+            if test_file.is_file():
+                content = test_file.read_text(encoding='utf-8')
+                if 'MyApp(' in content and 'package:flutter_test/flutter_test.dart' in content:
+                    test_file.unlink()
+                    removed.append(rel)
+                elif 'MyApp(' in content:
+                    raise BootstrapError(f'Unsupported template test referring to MyApp: {rel}')
     main.write_text('\n'.join(lines), encoding='utf-8')
     return {'status': 'PASS', 'main': 'lib/main.dart', 'template_tests_removed': removed,
             'entrypoint': screen['id'], 'repository_adapter': adapter['id'],
@@ -156,6 +159,7 @@ def _bootstrap_flutter_multiscreen(
     graph: dict,
     output: Path,
     package: str,
+    *, managed: bool = False,
 ) -> dict:
     entries = {c["id"]: c for c in graph["contracts"]}
 
@@ -386,69 +390,72 @@ def _bootstrap_flutter_multiscreen(
 
     main = output / "lib" / "main.dart"
 
-    if not main.is_file():
-        raise BootstrapError(
-            "Missing Flutter template lib/main.dart"
-        )
-
-
-    original = main.read_text(encoding="utf-8")
-
-    is_flutter_template = (
-        "class MyApp" in original
-        and "class MyHomePage" in original
-    )
-
-    is_cidd_bootstrap = (
-        "WidgetsFlutterBinding.ensureInitialized();" in original
-        and "runApp(MaterialApp(" in original
-        and "final repository =" in original
-    )
-
-    # An existing CIDD bootstrap may only be replaced inside
-    # the isolated assembly output, never in the source project.
-    parts = output.resolve().parts
-    is_assembly_output = (
-        ".cidd" in parts
-        and "assembled" in parts
-        and parts.index(".cidd") + 1 < len(parts)
-        and parts[parts.index(".cidd") + 1] == "assembled"
-    )
-
-    if not is_flutter_template and not (
-        is_cidd_bootstrap and is_assembly_output
-    ):
-        raise BootstrapError(
-            "Unsupported main.dart: expected Flutter template "
-            "or an existing CIDD bootstrap inside assembly output"
-        )
-
-    # Preserve the legacy bootstrap safety rule:
-    # remove only the known default Flutter widget test.
-    removed = []
-
-    for rel in (
-        "test/widget_test.dart",
-        "flutter/test/widget_test.dart",
-    ):
-        test_file = output / rel
-
-        if not test_file.is_file():
-            continue
-
-        content = test_file.read_text(encoding="utf-8")
-
-        if (
-            "MyApp(" in content
-            and "package:flutter_test/flutter_test.dart"
-            in content
-        ):
-            test_file.unlink()
-            removed.append(rel)
-        elif "MyApp(" in content:
+    if managed:
+        removed = _remove_default_widget_tests(output, package)
+    else:
+        if not main.is_file():
             raise BootstrapError(
-                f"Unsupported template test: {rel}"
+                "Missing Flutter template lib/main.dart"
             )
+
+
+        original = main.read_text(encoding="utf-8")
+
+        is_flutter_template = (
+            "class MyApp" in original
+            and "class MyHomePage" in original
+        )
+
+        is_cidd_bootstrap = (
+            "WidgetsFlutterBinding.ensureInitialized();" in original
+            and "runApp(MaterialApp(" in original
+            and "final repository =" in original
+        )
+
+        # An existing CIDD bootstrap may only be replaced inside
+        # the isolated assembly output, never in the source project.
+        parts = output.resolve().parts
+        is_assembly_output = (
+            ".cidd" in parts
+            and "assembled" in parts
+            and parts.index(".cidd") + 1 < len(parts)
+            and parts[parts.index(".cidd") + 1] == "assembled"
+        )
+
+        if not is_flutter_template and not (
+            is_cidd_bootstrap and is_assembly_output
+        ):
+            raise BootstrapError(
+                "Unsupported main.dart: expected Flutter template "
+                "or an existing CIDD bootstrap inside assembly output"
+            )
+
+        # Preserve the legacy bootstrap safety rule:
+        # remove only the known default Flutter widget test.
+        removed = []
+
+        for rel in (
+            "test/widget_test.dart",
+            "flutter/test/widget_test.dart",
+        ):
+            test_file = output / rel
+
+            if not test_file.is_file():
+                continue
+
+            content = test_file.read_text(encoding="utf-8")
+
+            if (
+                "MyApp(" in content
+                and "package:flutter_test/flutter_test.dart"
+                in content
+            ):
+                test_file.unlink()
+                removed.append(rel)
+            elif "MyApp(" in content:
+                raise BootstrapError(
+                    f"Unsupported template test: {rel}"
+                )
 
     main.write_text(
         "\n".join(lines),
@@ -569,6 +576,7 @@ def _bootstrap_flutter_http(
     graph: dict,
     output: Path,
     package: str,
+    *, managed: bool = False,
 ) -> dict:
     """Deterministic Flutter bootstrap for one HTTP repository."""
 
@@ -694,7 +702,8 @@ def _bootstrap_flutter_http(
         "}",
     ])
 
-    _validate_http_main(output)
+    if not managed:
+        _validate_http_main(output)
     removed = _remove_default_widget_tests(output, package)
 
     main_file = output / "lib" / "main.dart"
@@ -721,6 +730,7 @@ def _bootstrap_flutter_inbound_http(
     output: Path,
     package: str,
     config: dict,
+    *, managed: bool = False,
 ) -> dict:
     """Bootstrap one native sqlite3 app and its externally supplied HTTP adapter.
 
@@ -747,7 +757,7 @@ def _bootstrap_flutter_inbound_http(
 
     # The existing sqlite3 bootstrap validates the sealed graph and generates
     # the main entrypoint. We only add the declared HTTP composition root.
-    result = _bootstrap_flutter_legacy(graph, output, package)
+    result = _bootstrap_flutter_legacy(graph, output, package, managed=managed)
     main_file = output / "lib" / "main.dart"
     main = main_file.read_text(encoding="utf-8")
     marker = "  runApp(MaterialApp("
@@ -770,6 +780,7 @@ def bootstrap_flutter(
     graph: dict,
     output: Path,
     package: str,
+    *, managed: bool = False,
 ) -> dict:
     # Opt-in: without the explicit adapter declaration the legacy modes stay unchanged.
     config_path = output / "api-routes.yaml"
@@ -783,7 +794,7 @@ def bootstrap_flutter(
             raise BootstrapError("api-routes.yaml must contain a mapping")
         api = config.get("api")
         if isinstance(api, dict) and "implementation_class" in api:
-            return _bootstrap_flutter_inbound_http(graph, output, package, config)
+            return _bootstrap_flutter_inbound_http(graph, output, package, config, managed=managed)
 
 
     screens = [
@@ -796,7 +807,7 @@ def bootstrap_flutter(
     # single-screen HTTP and legacy bootstrap modes.
     if len(screens) > 1:
         return _bootstrap_flutter_multiscreen(
-            graph, output, package
+            graph, output, package, managed=managed
         )
 
     adapters = [
@@ -814,13 +825,13 @@ def bootstrap_flutter(
             ) from exc
 
         if adapter_spec.get("provider") == "memory":
-            return _bootstrap_flutter_multiscreen(graph, output, package)
+            return _bootstrap_flutter_multiscreen(graph, output, package, managed=managed)
 
         if adapter_spec.get("provider") == "http":
             return _bootstrap_flutter_http(
-                graph, output, package
+                graph, output, package, managed=managed
             )
 
     return _bootstrap_flutter_legacy(
-        graph, output, package
+        graph, output, package, managed=managed
     )

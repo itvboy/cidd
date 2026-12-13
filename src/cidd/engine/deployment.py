@@ -356,6 +356,14 @@ def deploy(
         "files": managed,
     }
 
+    validated = report.get("validated_artifacts")
+    if validated is not None:
+        if set(validated) != set(pending):
+            raise DeploymentError("Validated artifact set mismatch")
+        for relative, content in pending.items():
+            if _sha256(content) != validated[relative]:
+                raise DeploymentError(f"Staged artifact changed: {relative}")
+
     # Keep the previous contents for rollback.
     backup_root = _safe_path(
         project,
@@ -408,6 +416,9 @@ def deploy(
         for relative, content in pending.items():
             target = _safe_path(project, relative)
 
+            current = target.read_bytes() if target.is_file() else None
+            if current != originals[relative] or (target.exists() and not target.is_file()):
+                raise DeploymentError(f"Destination changed: {relative}")
             _atomic_write(target, content)
             written.append(relative)
 
@@ -520,3 +531,11 @@ def authorize_bootstrap(project: Path) -> bool:
         )
 
     return True
+
+
+def artifact_hashes(staging: Path, report: dict) -> dict[str, str]:
+    paths = [item["path"].replace("\\", "/") for item in report["contracts"]]
+    paths += ["lib/main.dart", "pubspec.yaml", "pubspec.lock"]
+    if len(set(paths)) != len(paths):
+        raise DeploymentError("Duplicate validated artifact path")
+    return {rel: _sha256(_safe_path(staging, rel).read_bytes()) for rel in paths}
