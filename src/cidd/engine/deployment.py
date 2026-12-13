@@ -1,4 +1,4 @@
-﻿"""Safe deployment of validated CIDD assembly artifacts."""
+"""Safe deployment of validated CIDD assembly artifacts."""
 
 from __future__ import annotations
 
@@ -144,8 +144,10 @@ def deploy(
     project: Path,
     staging: Path,
     report: dict,
+    auxiliary_files: dict[str, str | None] | None = None,
+    retired_files: dict[str, str] | None = None,
 ) -> dict:
-    """Publish validated contracts without replacing user files."""
+    """Publish validated contracts and authorized auxiliary files."""
 
     project = Path(project).absolute()
     staging = Path(staging).absolute()
@@ -230,6 +232,121 @@ def deploy(
             "sha256": _sha256(content),
         }
 
+    # Auxiliary files require explicit authorization and
+    # a matching pre-assembly snapshot.
+    allowed_auxiliary = {
+        "lib/main.dart": "bootstrap",
+        "pubspec.yaml": "configuration",
+        "pubspec.lock": "dependency-lock",
+    }
+
+    for relative, expected_hash in (auxiliary_files or {}).items():
+        if relative not in allowed_auxiliary:
+            raise DeploymentError(
+                f"Unsupported auxiliary file: {relative}"
+            )
+
+        if relative in pending:
+            raise DeploymentError(
+                f"Duplicate deployment path: {relative}"
+            )
+
+        source = _safe_path(staging, relative)
+        target = _safe_path(project, relative)
+
+        if not source.is_file():
+            raise DeploymentError(
+                f"Missing staged auxiliary file: {relative}"
+            )
+
+        if target.exists() and not target.is_file():
+            raise DeploymentError(
+                f"Invalid auxiliary destination: {relative}"
+            )
+
+        original = (
+            target.read_bytes()
+            if target.exists()
+            else None
+        )
+
+        actual_hash = (
+            _sha256(original)
+            if original is not None
+            else None
+        )
+
+        if actual_hash != expected_hash:
+            raise DeploymentError(
+                f"Auxiliary file changed during assembly: {relative}"
+            )
+
+        # Existing managed bootstrap files must remain intact.
+        owned = previous_files.get(relative)
+
+        if (
+            relative == "lib/main.dart"
+            and owned is not None
+            and actual_hash != owned["sha256"]
+        ):
+            raise DeploymentError(
+                f"Modified managed bootstrap: {relative}"
+            )
+
+        content = source.read_bytes()
+
+        pending[relative] = content
+        originals[relative] = original
+
+        managed[relative] = {
+            "owner": allowed_auxiliary[relative],
+            "sha256": _sha256(content),
+        }
+
+    # Retire only explicitly authorized template test files.
+    allowed_retirement = {
+        "test/widget_test.dart",
+        "flutter/test/widget_test.dart",
+    }
+
+    retiring = {}
+
+    for relative, expected_hash in (retired_files or {}).items():
+        if relative not in allowed_retirement:
+            raise DeploymentError(
+                f"Unsupported retirement path: {relative}"
+            )
+
+        if relative in pending:
+            raise DeploymentError(
+                f"Conflicting deployment operation: {relative}"
+            )
+
+        target = _safe_path(project, relative)
+        staged = _safe_path(staging, relative)
+
+        if staged.exists():
+            raise DeploymentError(
+                f"Retired file still exists in staging: {relative}"
+            )
+
+        if not target.is_file():
+            raise DeploymentError(
+                f"Missing retirement target: {relative}"
+            )
+
+        original = target.read_bytes()
+
+        if _sha256(original) != expected_hash:
+            raise DeploymentError(
+                f"Retirement target modified: {relative}"
+            )
+
+        retiring[relative] = original
+        originals[relative] = original
+
+        managed.pop(relative, None)
+
     manifest = {
         "schema": "cidd.deployment/0.1",
         "graph_fingerprint": report.get(
@@ -294,6 +411,20 @@ def deploy(
             _atomic_write(target, content)
             written.append(relative)
 
+        for relative, original in retiring.items():
+            target = _safe_path(project, relative)
+
+            if (
+                not target.is_file()
+                or target.read_bytes() != original
+            ):
+                raise DeploymentError(
+                    f"Retirement target changed: {relative}"
+                )
+
+            target.unlink()
+            written.append(relative)
+
         _atomic_write(
             manifest_path,
             _json_bytes(manifest),
@@ -330,6 +461,62 @@ def deploy(
     return {
         "status": "PASS",
         "files_deployed": len(pending),
+        "files_retired": len(retiring),
         "manifest": str(manifest_path),
         "backup": str(backup_root),
     }
+
+
+def authorize_bootstrap(project: Path) -> bool:
+    """Authorize regeneration of an intact managed bootstrap."""
+
+    project = Path(project).absolute()
+
+    manifest_path = _safe_path(
+        project,
+        ".cidd/deployment-manifest.json",
+    )
+
+    manifest = _read_manifest(manifest_path)
+
+    owned = manifest["files"].get("lib/main.dart")
+
+    if owned is None:
+        return False
+
+    if (
+        not isinstance(owned, dict)
+        or owned.get("owner") != "bootstrap"
+    ):
+        raise DeploymentError(
+            "Invalid bootstrap ownership record"
+        )
+
+    expected_hash = owned.get("sha256")
+
+    if (
+        not isinstance(expected_hash, str)
+        or len(expected_hash) != 64
+    ):
+        raise DeploymentError(
+            "Invalid managed bootstrap hash"
+        )
+
+    main = _safe_path(
+        project,
+        "lib/main.dart",
+    )
+
+    if not main.is_file():
+        raise DeploymentError(
+            "Managed bootstrap is missing: lib/main.dart"
+        )
+
+    actual_hash = _sha256(main.read_bytes())
+
+    if actual_hash != expected_hash:
+        raise DeploymentError(
+            "Modified managed bootstrap: lib/main.dart"
+        )
+
+    return True
